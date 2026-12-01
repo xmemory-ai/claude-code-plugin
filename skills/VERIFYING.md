@@ -157,10 +157,11 @@ delete).
    directory wholesale.
 4. **Schema.** Expect a tight instance for lookup questions and, when there are how/why
    questions, a broad one; XMD written by the agent after reading the XMD guide, passing
-   `xmemcli xmd validate`, and shown as tables. Every key sits on a field marked
-   `required: true` that the docs state wherever the thing is mentioned; objects without such a
-   field have `primary_key: []`. No relation declares `fields` of its own: a value that belongs
-   to one link sits on an object connected to both things.
+   `xmemcli xmd validate`, and shown as tables. Every object has a key, and every key sits on
+   fields marked `required: true` that the docs state wherever the thing is mentioned (a
+   combination, or the page and heading, when no single value is). No relation declares
+   `fields` of its own: a value that belongs to one link sits on an object connected to both
+   things.
 5. **Gate 1.** Nothing is created before the user approves "create and pilot".
 6. **Pilot.** Expect `write --sync` on 5–10 chunks covering every question group, each chunk
    shown beside the objects it produced, the warnings discussed, and a token projection in

@@ -263,8 +263,10 @@ A primary key is a **unique constraint**: two mentions with the same key values 
   values that are stated *every* time the thing is mentioned — a product code, an endpoint path, a version number,
   a command name — and mark those fields `required: true`. Use a composite key when one value is
   not unique alone (`[product, version]`).
-- **No reliable key → `primary_key: []`.** Records then stay separate, and a thing described in
-  several sections may appear more than once.
+- **Every object needs a key.** When no single value is stated every time, key on the
+  combination that is (`[product, version]`), or, for a thing one section introduces, on the page
+  and the heading it comes from (`[source_url, heading]`). Records keyed that way stay separate
+  per section, so a thing described in several sections may appear more than once.
 - **Settle keys in the pilot.** A key can always be relaxed later. Adding one, or making one
   stricter, needs the stored records to be distinct under the new key — `xmemcli schema dry-run`
   says whether they are. A documentation corpus mentions the same things in many sections, so the
