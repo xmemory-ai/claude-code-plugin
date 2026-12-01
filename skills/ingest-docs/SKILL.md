@@ -353,6 +353,11 @@ than one, use the cluster chosen at validation (step 5). On an instance-limit er
 say the plan's limit is reached, point at the Console, and stop — never delete anything to make
 room.
 
+If the create is refused because an object has no primary key, give that object one by the key
+rules above and create again. A warning that key fields were stored as required needs no fix:
+mark them `required: true` in `<run>/<instance-slug>.xmd.yml` too, so the file matches the
+instance.
+
 Then write the pilot chunks for real to every chosen instance, waiting for each:
 
 ```bash
