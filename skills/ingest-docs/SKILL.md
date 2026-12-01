@@ -267,12 +267,12 @@ A primary key is a **unique constraint**: two mentions with the same key values 
   combination that is (`[product, version]`), or, for a thing one section introduces, on the page
   and the heading it comes from (`[source_url, heading]`). Records keyed that way stay separate
   per section, so a thing described in several sections may appear more than once.
-- **Settle keys in the pilot.** A key can always be relaxed later. Adding one, or making one
-  stricter, needs the stored records to be distinct under the new key — `xmemcli schema dry-run`
-  says whether they are. A documentation corpus mentions the same things in many sections, so the
-  pilot is the easy moment to get keys right: while an instance holds only a handful of sections,
-  a key change costs no more than a fresh pilot instance.
-- Never add a key or a generated id just so an object can take part in a relation.
+- **Settle keys in the pilot.** A key can never be removed later, and changing one needs the
+  stored records to be distinct under the new key — `xmemcli schema dry-run` says whether they
+  are. A documentation corpus mentions the same things in many sections, so the pilot is the
+  easy moment to get keys right: while an instance holds only a handful of sections, a key change
+  costs no more than a fresh pilot instance.
+- Never add a generated id just to link records: a relation links them without one.
 - **A keyed record collects every section that mentions it.** Each write that names a keyed
   record can set its fields, and the latest value stands. On an object many sections mention —
   a product, an API endpoint, a command — keep to fields the docs state the same way wherever
