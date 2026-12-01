@@ -65,6 +65,15 @@ HARD_MAX_FACTOR = 3
 WINDOWS_ARG_LIMIT = 30000
 # How a failed write that may nevertheless have been stored is reported, logged and counted.
 MAY_HAVE_LANDED = "it may have landed - check whether it is stored, then --mark-stored or --resend-unknown"
+# How a refused write's error starts on its way out of `submit`; the rest is the server's message.
+REFUSED = "refused: "
+# What to do about a refused chunk; the report carries it when there is one.
+REFUSED_NEXT = (
+    "nothing of a refused chunk was stored. For each record its refusal names: if the chunk's text states the "
+    "missing key part or field, change the instance's description so extraction states it, then rerun with "
+    "--resend-refused; if the text does not state it, write that record by its whole key with `xmemcli write "
+    "--mutations-file`, or leave it out"
+)
 # Pause before asking again for a finished write's report, times the attempt.
 REPORT_RETRY_SECONDS = 5
 USER_AGENT = "xmemory-ingest-docs/1.0 (+https://xmemory.ai)"
@@ -1569,6 +1578,32 @@ def rejected(result: CliResult) -> bool:
     return status is not None and 400 <= status < 500 and status != 408
 
 
+def write_refusal(doc: Any) -> tuple[str, dict[str, Any]] | None:
+    """A refused write's message and rejection, or None.
+
+    The server refuses a write that leaves out a key part or a required field, or would clear a
+    required field, and stores nothing of it: its error message gives one line per incomplete
+    record with its fix, and its `rejection` holds the same facts as fields. Sending the same text
+    again gets the same answer, so a refused write is never sent again as it is. The rejection sits
+    in the error's `details`, on an HTTP error and on a write's status alike, and beside the message
+    in an error document.
+    """
+    if not isinstance(doc, dict):
+        return None
+    error = doc.get("error")
+    holders = [doc]
+    if isinstance(error, dict):
+        holders.append(error)
+        if isinstance(error.get("details"), dict):
+            holders.append(error["details"])
+    for holder in holders:
+        rejection = holder.get("rejection")
+        if isinstance(rejection, dict):
+            message = error.get("message") if isinstance(error, dict) else error
+            return str(message or "the write was refused"), rejection
+    return None
+
+
 # --------------------------------------------------------------------------------------------
 # write
 # --------------------------------------------------------------------------------------------
@@ -1579,15 +1614,17 @@ class Task:
     chunk: dict[str, Any]
     instance: str
     resume_write_id: str | None = None
+    rejection: dict[str, Any] | None = None  # the server's, once it refused the write
 
 
 @dataclass
 class Outcome:
     task: Task
-    status: str  # completed | failed | pending | stopped | skipped
+    status: str  # completed | failed | refused | pending | stopped | skipped
     write_id: str | None = None
     error: str = ""
     pilot: dict[str, Any] | None = None
+    rejection: dict[str, Any] | None = None
 
 
 class Writer:
@@ -1602,8 +1639,11 @@ class Writer:
         self.lock = threading.Lock()
         self.pk_cache: dict[str, dict[str, list[str]]] = {}
 
-    def log(self, task: Task, status: str, write_id: str | None = None, error: str = "") -> None:
-        row = {
+    def log(
+        self, task: Task, status: str, write_id: str | None = None, error: str = "",
+        rejection: dict[str, Any] | None = None,
+    ) -> None:
+        row: dict[str, Any] = {
             "at": now_iso(),
             "instance": task.instance,
             "chunk": task.chunk["id"],
@@ -1614,6 +1654,8 @@ class Writer:
             row["write_id"] = write_id
         if error:
             row["error"] = error[:2000]
+        if rejection is not None:
+            row["rejection"] = rejection
         line = json.dumps(row, ensure_ascii=False) + "\n"
         with self.lock:
             with self.run.state.open("a", encoding="utf-8") as handle:
@@ -1643,7 +1685,7 @@ class Writer:
         return False
 
     def wait(self, task: Task, write_id: str) -> tuple[str, str]:
-        """Poll one async write to a terminal state: (completed|failed|pending|stopped, error)."""
+        """Poll one async write to a terminal state: (completed|failed|refused|pending|stopped, error)."""
         deadline = time.monotonic() + self.status_timeout
         errors = 0
         while True:
@@ -1667,6 +1709,10 @@ class Writer:
             if state == "completed":
                 return "completed", ""
             if state == "failed":
+                refusal = write_refusal(doc)
+                if refusal is not None:
+                    task.rejection = refusal[1]
+                    return "refused", refusal[0]
                 return "failed", str(doc.get("error_detail") or doc.get("error") or state)
             if state == "not_found":
                 return "not_found", "this write's status is not available"
@@ -1714,6 +1760,10 @@ class Writer:
                 return result, ""
             if self.fatal(result):
                 return None, self.not_sent(task, attempt + 1)
+            refusal = write_refusal(result.doc)
+            if refusal is not None:
+                task.rejection = refusal[1]
+                return None, REFUSED + refusal[0]
             if retryable(result) and attempt < 4:
                 delay = retry_delay(result, attempt)
                 progress(f"[write] {task.chunk['id']} -> {task.instance[:8]}: {result.error}; retrying in {int(delay)}s")
@@ -1747,6 +1797,12 @@ class Writer:
                 if not self.force:
                     pilot = self.report(task, functools.partial(self.completed_write, task, write_id)) if self.sync else None
                     return Outcome(task, "completed", write_id, pilot=pilot)
+            elif state == "refused":
+                # Nothing of it was stored, and the same text gets the same answer: it is sent again
+                # only under --force, once what the rejection names is fixed.
+                self.log(task, "refused", write_id, error, task.rejection)
+                if not self.force:
+                    return Outcome(task, "refused", write_id, error, rejection=task.rejection)
             elif state == "not_found":
                 if not self.force:
                     # A write's status can be looked up for a limited time, so one sent long ago
@@ -1770,6 +1826,10 @@ class Writer:
                 if error.startswith(MAY_HAVE_LANDED):
                     self.log(task, "unknown", error=error)
                     return Outcome(task, "unknown", error=error)
+                if error.startswith(REFUSED):
+                    error = error[len(REFUSED):]
+                    self.log(task, "refused", error=error, rejection=task.rejection)
+                    return Outcome(task, "refused", error=error, rejection=task.rejection)
                 last_error = error
                 break
             doc = result.doc if isinstance(result.doc, dict) else {}
@@ -1793,6 +1853,10 @@ class Writer:
                 return Outcome(task, "pending", write_id, error)
             if state == "stopped":
                 return Outcome(task, "stopped", write_id)
+            if state == "refused":
+                # Never sent again as it is: the same text gets the same answer.
+                self.log(task, "refused", write_id, error, task.rejection)
+                return Outcome(task, "refused", write_id, error, rejection=task.rejection)
             self.log(task, "failed", write_id, error)
             last_error = error
             if round_ == 0:
@@ -2066,7 +2130,7 @@ def state_by_instance(run: Run) -> dict[str, dict[str, dict[str, Any]]]:
             continue
         if key in before_sending:
             earlier, earlier_stored = before_sending.pop(key)
-            if row["status"] in ("failed", "not_sent"):
+            if row["status"] in ("failed", "refused", "not_sent"):
                 if earlier is None:
                     rows.pop(row["chunk"], None)
                 else:
@@ -2076,7 +2140,7 @@ def state_by_instance(run: Run) -> dict[str, dict[str, dict[str, Any]]]:
         if row["status"] == "not_sent":
             continue
         earlier = rows.get(row["chunk"])
-        if row["status"] == "failed" and earlier is not None:
+        if row["status"] in ("failed", "refused") and earlier is not None:
             if earlier["hash"] != row["hash"]:
                 continue  # a different version that failed was never stored; the earlier one still is
             if stored.get(key, {}).get("hash") == row["hash"]:
@@ -2148,14 +2212,29 @@ def mark_stored(run: Run, instances: list[str], args: argparse.Namespace) -> int
     return 0
 
 
+def refused_entry(chunk: str, instance: str, row: dict[str, Any]) -> dict[str, Any]:
+    """A refused write as the report lists it: the server's message, which gives one line per
+    incomplete record with its fix, and those records from the rejection. The whole rejection is in
+    the log."""
+    rejection = row.get("rejection") or {}
+    records = rejection.get("records") if isinstance(rejection.get("records"), list) else []
+    return {
+        "chunk": chunk,
+        "instance": instance,
+        "error": row.get("error", ""),
+        "records_to_fix": [r for r in records if isinstance(r, dict) and r.get("status") == "incomplete"],
+    }
+
+
 def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Namespace) -> int:
     manifest = run.load_manifest()
     chunks = select_chunks(manifest, args)
     latest = state_by_instance(run)
     tasks: list[Task] = []
-    buckets = ("completed", "already_written", "failed", "pending", "unknown", "not_attempted")
+    buckets = ("completed", "already_written", "failed", "refused", "pending", "unknown", "not_attempted")
     counts = {i: dict.fromkeys(buckets, 0) for i in instances}
     held: list[dict[str, Any]] = []  # unknown from earlier runs: listed, so each can be checked
+    held_refused: list[dict[str, Any]] = []  # refused in an earlier run: never sent again as it is
     for chunk in chunks:
         for instance in instances:
             row = latest.get(instance, {}).get(chunk["id"])
@@ -2164,6 +2243,10 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
                 status = "unknown"  # the run stopped while this write was leaving: it may have landed
             if status == "completed" and not args.force:
                 counts[instance]["already_written"] += 1
+                continue
+            if status == "refused" and not (args.force or args.resend_refused):
+                counts[instance]["refused"] += 1
+                held_refused.append(refused_entry(chunk["id"], instance, row or {}))
                 continue
             if status == "unknown" and not (args.force or args.resend_unknown):
                 counts[instance]["unknown"] += 1
@@ -2216,13 +2299,18 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
     outcomes = [f.result() for f in futures if f.done() and not f.cancelled()]
     failures = []
     unknown: list[dict[str, Any]] = []
+    refused: list[dict[str, Any]] = []
     pilot = []
     for task in (t for t, f in zip(tasks, futures) if f.cancelled()):
         counts[task.instance]["not_attempted"] += 1
     for outcome in outcomes:
         bucket = counts[outcome.task.instance]
-        key = outcome.status if outcome.status in ("completed", "failed", "pending", "unknown") else "not_attempted"
+        reported = ("completed", "failed", "refused", "pending", "unknown")
+        key = outcome.status if outcome.status in reported else "not_attempted"
         bucket[key] += 1
+        if outcome.status == "refused":
+            row = {"error": outcome.error, "rejection": outcome.rejection}
+            refused.append(refused_entry(outcome.task.chunk["id"], outcome.task.instance, row))
         if outcome.status == "failed":
             failures.append({"chunk": outcome.task.chunk["id"], "instance": outcome.task.instance, "error": outcome.error})
         if outcome.status == "unknown":
@@ -2239,6 +2327,11 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
         "failures_count": len(failures),
         # This run's unknown writes, then those held back from earlier runs, each with its reason.
         "unknown": (unknown + held)[:50],
+        # Refused writes stored nothing, and are not sent again as they are: this run's, then those
+        # held from earlier runs, each with the server's message and the records it names.
+        "refused": (refused + held_refused)[:20],
+        "refused_count": len(refused) + len(held_refused),
+        **({"refused_next": REFUSED_NEXT} if refused or held_refused else {}),
         "seconds": int(time.monotonic() - started),
         "log": str(run.state),
     }
@@ -2251,7 +2344,7 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
         return 130
     if writer.stop_reason:
         return 3
-    return 1 if failures or unknown else 0
+    return 1 if failures or unknown or refused or held_refused else 0
 
 
 class RunLock:
@@ -2373,7 +2466,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     latest = state_by_instance(run)
     report = {}
     for instance, rows in latest.items():
-        states = {"completed": 0, "failed": 0, "pending": 0, "unknown": 0, "outdated": 0, "not_written": 0}
+        states = dict.fromkeys(("completed", "failed", "refused", "pending", "unknown", "outdated", "not_written"), 0)
         for chunk in manifest:
             row = rows.get(chunk["id"])
             if row is None:
@@ -2554,6 +2647,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--resend-unknown", action="store_true",
         help="Send again the chunks whose earlier write may or may not have landed (status unknown)",
+    )
+    p.add_argument(
+        "--resend-refused", action="store_true",
+        help="Send again the chunks whose earlier write was refused, once the instance's description makes "
+             "extraction state what the refusal named",
     )
     p.add_argument(
         "--mark-stored", action="store_true",

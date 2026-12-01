@@ -57,6 +57,23 @@ def first(name):
     except FileExistsError:
         return False
 
+# A write the server refuses: it leaves out a key part, so nothing of it is stored. The names are invented.
+REFUSAL = "Nothing was stored. Incomplete records: 1 of 2. Person (first_name \"Lisevka\", city \"Quellby\"): " \
+    "missing key field(s) last_name (a Person is identified by first_name and last_name). Fix: state Lisevka's " \
+    "last name (a made-up short slug serves where the text gives none) and resend the whole write."
+REJECTION = {"stored": False, "records_understood": 2, "records_to_fix": 1, "records": [
+    {"type": "Person", "action": "create", "status": "incomplete", "mutation": None,
+     "identified_by": ["first_name", "last_name"], "stated": {"first_name": "Lisevka", "city": "Quellby"},
+     "missing": [{"field": "last_name", "kind": "key", "needed": "in every write that names a Person, since a "
+                  "Person is identified by first_name and last_name"}],
+     "would_clear": [],
+     "fix": "State Lisevka's last name (a made-up short slug serves where the text gives none) and resend the "
+            "whole write."},
+    {"type": "Person", "action": "create", "status": "complete",
+     "key": {"first_name": "Vaskelin", "last_name": "Tavost"}},
+], "next_step": "Send the whole write again with these fixes. The complete records were not stored either, so keep them "
+                "in it."}
+
 def writes_so_far():
     with open(os.path.join(state, "calls.jsonl")) as log:
         return sum(1 for line in log if "write" in json.loads(line) and "write-status" not in json.loads(line))
@@ -73,6 +90,8 @@ if command == "write":
         out({"error": "rate limited (retry_after: 0s)", "status": 429, "stage": "request"}, 3)
     if mode == "bad_request":
         out({"error": "text too long", "status": 400, "stage": "request"}, 3)
+    if mode == "refused_at_once":
+        out({"error": REFUSAL, "status": 400, "stage": "request", "rejection": REJECTION}, 3)
     if mode == "no_write_id" and "--no-wait" in rest:
         out({"queued": True})
     if mode == "unreadable_200":
@@ -95,6 +114,9 @@ if command == "write-status":
         out({"write_id": write_id, "write_status": "failed", "error_detail": "extraction failed"})
     if mode == "pending":
         out({"write_id": write_id, "write_status": "extracting", "timed_out": True}, 5)
+    if mode == "refused":
+        out({"write_id": write_id, "write_status": "failed", "error": {
+            "code": "VALIDATION_ERROR", "message": REFUSAL, "details": {"rejection": REJECTION}}}, 3)
     if mode == "status_not_found":
         out({"write_id": write_id, "write_status": "not_found"})
     if mode == "in_progress_status":
@@ -653,7 +675,8 @@ class WriteLoopTests(unittest.TestCase):
         run_main(["prepare", "--run", self.run_dir])
         code, report = self.write("--all")
         self.assertEqual(report["instances"][INSTANCE], {
-            "completed": 1, "already_written": 2, "failed": 0, "pending": 0, "unknown": 0, "not_attempted": 0,
+            "completed": 1, "already_written": 2, "failed": 0, "refused": 0, "pending": 0, "unknown": 0,
+            "not_attempted": 0,
         })
         _, status = run_main(["status", "--run", self.run_dir])
         self.assertEqual(status["instances"][INSTANCE]["completed"], 3)
@@ -710,6 +733,93 @@ class WriteLoopTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(report["failures"][0]["error"], "text too long")
         self.assertEqual(self.calls("--no-wait"), 1)
+
+    def test_a_refused_write_is_reported_with_its_fix_and_not_sent_again(self) -> None:
+        # Nothing of it was stored, and the same text would get the same answer.
+        self.mode("refused")
+        chunk = self.first_chunk()
+        code, report = self.write("--chunks", chunk)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["instances"][INSTANCE]["refused"], 1)
+        self.assertEqual((report["failures"], report["unknown"]), ([], []))
+        [refused] = report["refused"]
+        self.assertTrue(refused["error"].startswith("Nothing was stored. Incomplete records: 1 of 2."))
+        self.assertEqual([r["stated"]["first_name"] for r in refused["records_to_fix"]], ["Lisevka"])
+        self.assertIn("--resend-refused", report["refused_next"])
+        self.assertEqual(self.calls("--no-wait"), 1)
+        rows = [json.loads(line) for line in Path(self.run_dir, "state.jsonl").read_text().splitlines()]
+        self.assertEqual([row["status"] for row in rows], ["sending", "queued", "refused"])
+        self.assertEqual(rows[-1]["rejection"]["records_to_fix"], 1)
+        self.mode("ok")
+        code, report = self.write("--chunks", chunk)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.calls("--no-wait"), 1)
+        self.assertEqual(report["refused"], [refused])
+        _, status = run_main(["status", "--run", self.run_dir])
+        self.assertEqual(status["instances"][INSTANCE]["refused"], 1)
+
+    def test_a_write_refused_as_it_is_sent_is_not_sent_again(self) -> None:
+        self.mode("refused_at_once")
+        chunk = self.first_chunk()
+        code, report = self.write("--chunks", chunk)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["instances"][INSTANCE]["refused"], 1)
+        self.assertEqual((report["failures"], report["unknown"], report["stopped"]), ([], [], None))
+        self.assertEqual(report["refused"][0]["records_to_fix"][0]["missing"][0]["field"], "last_name")
+        self.mode("ok")
+        self.write("--chunks", chunk)
+        self.assertEqual(self.calls("--no-wait"), 1)
+
+    def test_a_followed_write_that_was_refused_is_not_sent_again(self) -> None:
+        self.mode("pending")
+        chunk = self.first_chunk()
+        self.write("--chunks", chunk, "--status-timeout", "1")
+        self.mode("refused")
+        code, report = self.write("--chunks", chunk)
+        self.assertEqual(report["instances"][INSTANCE]["refused"], 1)
+        self.assertEqual(self.calls("--no-wait"), 1)
+
+    def test_a_refused_chunk_is_sent_again_with_resend_refused(self) -> None:
+        # Once the instance's description makes extraction state what the refusal named.
+        self.mode("refused")
+        chunk = self.first_chunk()
+        self.write("--chunks", chunk)
+        self.mode("ok")
+        code, report = self.write("--chunks", chunk, "--resend-refused")
+        self.assertEqual(code, 0)
+        self.assertEqual(report["instances"][INSTANCE]["completed"], 1)
+        self.assertNotIn("refused_next", report)
+        self.assertEqual(self.calls("--no-wait"), 2)
+        _, status = run_main(["status", "--run", self.run_dir])
+        self.assertEqual(status["instances"][INSTANCE]["refused"], 0)
+
+    def test_a_refused_version_does_not_replace_the_stored_one(self) -> None:
+        original = page("Beta", {"Usage": "Beta allows 10 seats. " * 5})
+        (self.docs / "beta.md").write_text(original)
+        run_main(["prepare", "--run", self.run_dir])
+        self.write("--all")
+        (self.docs / "beta.md").write_text(page("Beta", {"Usage": "Beta allows 20 seats. " * 5}))
+        run_main(["prepare", "--run", self.run_dir])
+        self.mode("refused_at_once")
+        code, report = self.write("--all")
+        self.assertEqual(report["instances"][INSTANCE]["refused"], 1)
+        (self.docs / "beta.md").write_text(original)
+        run_main(["prepare", "--run", self.run_dir])
+        self.mode("ok")
+        code, report = self.write("--all")
+        self.assertEqual(report["instances"][INSTANCE]["already_written"], 3)
+        self.assertEqual(self.calls("--no-wait"), 4)
+
+    def test_a_refused_rewrite_leaves_the_stored_version_stored(self) -> None:
+        chunk = self.first_chunk()
+        self.write("--chunks", chunk)
+        self.mode("refused")
+        code, report = self.write("--chunks", chunk, "--force")
+        self.assertEqual(report["instances"][INSTANCE]["refused"], 1)
+        self.mode("ok")
+        code, report = self.write("--chunks", chunk)
+        self.assertEqual(report["instances"][INSTANCE]["already_written"], 1)
+        self.assertEqual(self.calls("--no-wait"), 2)
 
     def test_a_pilot_write_still_in_flight_is_followed_by_its_id_not_sent_again(self) -> None:
         # The server is still extracting when the wait runs out: the write keeps its id, and the
