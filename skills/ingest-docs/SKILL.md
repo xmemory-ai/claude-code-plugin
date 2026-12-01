@@ -59,7 +59,7 @@ unless it is already there: a local ignore that is never committed, so nothing a
 | `discover SOURCE... --run DIR` | Lists the pages a source offers, grouped; sends nothing to xmemory |
 | `prepare --run DIR` | Fetches the pages in scope, converts them to Markdown, splits them into chunks, writes `manifest.jsonl` |
 | `sample --run DIR --questions FILE` | Picks the chunks that best match each question |
-| `write --run DIR --instance ID... (--chunks IDS \| --all) [--sync]` | Writes chunks to every listed instance through xmemcli; `--sync` waits for each write and reports what it stored (the pilot, and any rewrite you want to inspect); `--force`, `--resend-unknown` and `--mark-stored` are explained where they are used |
+| `write --run DIR --instance ID... (--chunks IDS \| --all) [--sync]` | Writes chunks to every listed instance through xmemcli; `--sync` waits for each write and reports what it stored (the pilot, and any rewrite you want to inspect); `--force`, `--resend-unknown`, `--resend-refused` and `--mark-stored` are explained where they are used |
 | `status --run DIR` | What has been written, per instance |
 | `ask --run DIR --instance ID... --questions FILE` | Runs the questions through `xmemcli read` |
 
@@ -386,6 +386,12 @@ Check, and say what you see:
   `report_error` landed but its report could not be read: look at that write in the Console.
 - **`came out without its key`** — a keyed object was extracted without its key value, so it
   would be matched with others like it. Fix the key or the description that should fill it.
+- **`refused`** — nothing of that write was stored: a record extracted from the chunk leaves out
+  a key part or a required field. The report lists the chunk under `refused` with the server's
+  message, one line per record with its fix, and those records under `records_to_fix`, each with
+  what is `missing`. A key part or required field the chunk states needs a description that makes
+  extraction state it; one the docs do not state every time the thing is mentioned does not
+  belong in the key, or should not be required (see [Keys](#keys-settle-them-in-the-pilot)).
 - **`merged_field_conflicts`** — the server merged records whose values disagree: the key may be
   too coarse. Other `server_notes` buckets are counts for information.
 - **`overwrote … value(s)`** — a write changed a record an earlier chunk wrote, and the warning
@@ -456,8 +462,8 @@ already sent finish on the server, and the same command picks them up without se
 again. That includes a background task the client stopped at a time limit, with no report:
 run the same command again. Only one `write` or `prepare` runs per run directory at a time.
 
-When it ends, report per instance: `completed`, `already_written`, `failed`, `pending`,
-`unknown`, `not_attempted`, and `stopped` if set. The bulk write does not count tokens per write;
+When it ends, report per instance: `completed`, `already_written`, `failed`, `refused`,
+`pending`, `unknown`, `not_attempted`, and `stopped` if set. The bulk write does not count tokens per write;
 the Console shows what the run used.
 
 - **Quota** (`stopped: quota exhausted…`) — say which limit; the same command resumes after the
@@ -467,6 +473,17 @@ the Console shows what the run used.
   below.
 - **`failed`** — list the chunk ids and errors; the same command retries them. A write that keeps
   failing with the same error needs a look at that one chunk.
+- **`refused`** — nothing of that write was stored: a record extracted from the chunk leaves out a
+  key part or a required field, or would clear a required field. The report lists each under
+  `refused`, including those held from earlier runs, with the server's message (one line per
+  incomplete record, with its fix) and those records under `records_to_fix`. The same text gets
+  the same answer, so a refused chunk is not sent again on its own. For each record it names:
+  - **the chunk states what is missing** → the description that should carry it is too narrow:
+    propose the fix as in [step 8](#8-verify), then send the chunk again with
+    `write --chunks <ids> --resend-refused`;
+  - **the chunk does not state it** → fix the description so extraction leaves such a record out,
+    then `--resend-refused`; to store that record anyway, ask the user for what is missing and
+    write it by its whole key with a structured write, as in [step 8](#8-verify).
 - **`pending`** — still processing when the wait ran out; the same command checks them again
   without resending.
 - **`unknown`** — the script could not confirm the outcome (for example, the connection dropped

@@ -42,6 +42,18 @@ answering questions from what was saved earlier.
   object/field/relation schema. Use `get_instance_schema` when you need to know what shapes the
   instance can store before answering a schema question.
 
+### A write states each record's key
+
+Each record a write names is identified by its key fields (each object's `primary_key` in
+`get_instance_schema`). State all of them, and for a new record every required field that has no
+default; a write may not clear a required field. A write that breaks this is refused whole and
+nothing of it is stored: `write` answers with status `rejected`, an `error` that gives one line per
+incomplete record with its fix, and the same facts under `rejection`; for `write_async`,
+`write_status` reports it `failed` with that error. Ask the user for what is missing, or leave that
+record out, and send the whole write again; the same write sent unchanged is refused again. When
+you cannot state every key field of what you save (a person known only by first name), use
+`write`, so a refusal comes back at once.
+
 ### Advanced — schema evolution
 
 The instance exposes a schema-evolution lifecycle. The engine proposes schema improvements from
