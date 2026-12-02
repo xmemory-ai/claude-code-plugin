@@ -223,8 +223,7 @@ Propose one **tight** instance for the lookup groups and, when descriptive quest
 Read the XMD guide first and follow it: fetch `https://xmemory.ai/xmd/index.html.md` (the
 Markdown copy of https://xmemory.ai/xmd/). Write the schema yourself from the questions; do not
 hand it to a generator. The guide is your reference, not part of the corpus: read it whole even
-when the docs being loaded include it. Where the guide suggests trying a schema with `extract`
-before creating an instance, the pilot below does that job on real sections.
+when the docs being loaded include it.
 
 Look at how the docs phrase things before you write: run `sample` on the questions and read five
 of the chunk files it names, spread across the question groups — those five only.
