@@ -268,11 +268,13 @@ A primary key is a **unique constraint**: two mentions with the same key values 
   such value, key on where it is introduced, `[source_url, section]`, two required text fields
   described as:
   - `source_url`: the chunk's `Source:` line, as written;
-  - `section`: the full path of headings the thing sits under, from the page title down to the
-    nearest heading above it, joined with ` > ` (`Install > Mobile > Examples`), read from the
-    chunk's `Page:` / `Section:` line and the headings in its text; the page title alone when the
-    thing comes before any heading. The nearest heading alone is not enough: two sections of one
-    page often share a heading (`Mobile > Examples` and `Desktop > Examples`).
+  - `section`: the section the thing sits in, as the chunk names it: the nearest heading above it
+    in the chunk's text, written out whole (each heading there carries its full path,
+    `API > Limits > Mobile > Examples`, and a path the page repeats carries a number,
+    `Limits > Examples (2)`); for text before the chunk's first heading, the chunk's `Section:`
+    line without any `(part … of …)` note; the page title when the chunk shows neither. A
+    heading's own title is not enough: two sections of one page often share one
+    (`Mobile > Examples` and `Desktop > Examples`).
 
   This key suits only a type that one section introduces at most once. When a section can
   introduce several things of the type (two limits in one `Examples` section), add the value
@@ -397,14 +399,16 @@ Check, and say what you see:
   clearly holds the answer is inconclusive — [check what is stored](#checking-what-is-stored)
   for that answer; only when it is missing is a description too narrow. A record with
   `report_error` landed but its report could not be read: look at that write in the Console.
-- **`came out without its key`** — a keyed object was extracted without its key value, so it
-  would be matched with others like it. Fix the key or the description that should fill it.
+- **`came out without its key`** — a keyed object was extracted without a key value; the server
+  refuses such a write (`refused`, below). Fix the key or the description that should fill it.
 - **`refused`** — nothing of that write was stored: a record extracted from the chunk leaves out
-  a key part or a required field. The report lists the chunk under `refused` with the server's
-  message, one line per record with its fix, and those records under `records_to_fix`, each with
-  what is `missing`. A key part or required field the chunk states needs a description that makes
-  extraction state it; one the docs do not state every time the thing is mentioned does not
-  belong in the key, or should not be required (see [Keys](#keys-settle-them-in-the-pilot)).
+  a key part or a required field, or would clear a required field. The report lists the chunk
+  under `refused` with the server's message, one line per record with its fix, and those records
+  under `records_to_fix`, each with what is `missing` and what it `would_clear`. A key part or
+  required field the chunk states needs a description that makes extraction state it; one the
+  docs do not state every time the thing is mentioned does not belong in the key, or should not be
+  required (see [Keys](#keys-settle-them-in-the-pilot)). A required field a record would clear
+  needs a description that gives it a value or leaves it out, so the stored value stays.
 - **`merged_field_conflicts`** — the server merged records whose values disagree: the key may be
   too coarse. Other `server_notes` buckets are counts for information.
 - **`overwrote … value(s)`** — a write changed a record an earlier chunk wrote, and the warning
@@ -490,15 +494,20 @@ the Console shows what the run used.
   key part or a required field, or would clear a required field. The report lists them under
   `refused`, including those held from earlier runs, with the server's message (one line per
   incomplete record, with its fix) and those records under `records_to_fix`; it lists at most
-  20, `refused_count` gives how many there are, and the run's state log (`log` in the report)
-  holds every one, so work through them all. The same text gets
-  the same answer, so a refused chunk is not sent again on its own. For each record it names:
+  20 chunks, `refused_count` gives how many there are, and the run's state log (`log` in the
+  report) holds every one, so work through them all. Apart from that, the server lists a bounded
+  number of incomplete records per write: a chunk with more gives `more_incomplete_records`, the
+  count it did not list. A refused chunk is held: it is not sent again on its own while its text
+  is unchanged. For each record it names:
   - **the chunk states what is missing** → the description that should carry it is too narrow:
     propose the fix as in [step 8](#8-verify), then send the chunk again with
     `write --chunks <ids> --resend-refused`;
   - **the chunk does not state it** → fix the description so extraction leaves such a record out,
     then `--resend-refused`; to store that record anyway, ask the user for what is missing and
-    write it by its whole key with a structured write, as in [step 8](#8-verify).
+    write it by its whole key with a structured write, as in [step 8](#8-verify);
+  - **a record would clear a required field** (`would_clear`) → fix the description so extraction
+    gives that field a value, or leaves it out to keep the stored one, then `--resend-refused`, so
+    the record's other values are stored with it.
 - **`pending`** — still processing when the wait ran out; the same command checks them again
   without resending.
 - **`unknown`** — the script could not confirm the outcome (for example, the connection dropped

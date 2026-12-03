@@ -159,7 +159,9 @@ delete).
    questions, a broad one; XMD written by the agent after reading the XMD guide, passing
    `xmemcli xmd validate`, and shown as tables. Every object has a key, and every key sits on
    fields marked `required: true` that the docs state wherever the thing is mentioned (a
-   combination, or the page and heading, when no single value is). No relation declares
+   combination, or the page and the section's full heading path as the chunk names it, with the
+   value that tells things apart where a section introduces several, when no single value is). No
+   relation declares
    `fields` of its own: a value that belongs to one link sits on an object connected to both
    things.
 5. **Gate 1.** Nothing is created before the user approves "create and pilot".
