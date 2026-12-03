@@ -238,6 +238,10 @@ Write one XMD file per instance, `<run>/<instance-slug>.xmd.yml`:
 
 - **Objects** for the things the questions ask about, **fields** for the values they ask for,
   **relations** only where a question crosses from one thing to another.
+- **A value that belongs to one link, not to either thing** — the role a person has on a project,
+  the version in which a command gained an option — goes on an object of its own, connected to
+  both things by relations. A relation can declare fields of its own, but only structured writes
+  fill them, and this workflow writes text.
 - **Descriptions are extraction rules**, not labels: what qualifies and what does not, units and
   formats, how to tell similar fields apart, enum decision rules. Say in descriptions that each
   input starts with a `Page:` / `Section:` breadcrumb and a `Source:` URL, and that a value's
