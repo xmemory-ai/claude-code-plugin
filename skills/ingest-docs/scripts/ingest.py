@@ -71,8 +71,10 @@ REFUSED = "refused: "
 REFUSED_NEXT = (
     "nothing of a refused chunk was stored. For each record its refusal names: if the chunk's text states the "
     "missing key part or field, change the instance's description so extraction states it, then rerun with "
-    "--resend-refused; if the text does not state it, write that record by its whole key with `xmemcli write "
-    "--mutations-file`, or leave it out"
+    "--resend-refused; if the text does not state it, change the description so extraction leaves such a record "
+    "out, then rerun with --resend-refused to store the chunk's other records, and to store that record too, ask "
+    "the user for what is missing and write it by its whole key with `xmemcli --json --instance-id <id> write "
+    "--mutations-file <file>`"
 )
 # Pause before asking again for a finished write's report, times the attempt.
 REPORT_RETRY_SECONDS = 5

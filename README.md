@@ -279,9 +279,9 @@ permission; `get_instance_schema`, `get_setup_instructions`, `list_schema_migrat
 | Tool | What it does |
 |---|---|
 | `write_async` | Preferred write path — save create/update/delete intent in natural language; returns immediately. |
-| `write` | Synchronous write; use only when you must read the same data back in the same turn. |
+| `write` | Synchronous write; use it when you must read the same data back in the same turn, or when a record may lack one of its key fields, so a refusal comes back at once. |
 | `read` | Query the instance in natural language (lookups, aggregations, listings, traversals). |
-| `write_status` | Diagnostic only — check once whether a specific async write landed, and how long it took. `queued`, `processing`, `extracting`, `extracted` and `applying` all mean it is still in flight. |
+| `write_status` | Check once, when the outcome matters, whether a specific async write landed, and how long it took; never poll it. `queued`, `processing`, `extracting`, `extracted` and `applying` all mean it is still in flight; `failed` carries the reason, such as a refusal. |
 | `get_instance_id` | Return the instance ID for the current session. |
 | `get_instance_schema` | Return the instance's object/field/relation schema. |
 | `get_context_pack` | Return the instance's session-start context. |

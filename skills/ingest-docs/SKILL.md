@@ -264,9 +264,21 @@ A primary key is a **unique constraint**: two mentions with the same key values 
   a command name — and mark those fields `required: true`. Use a composite key when one value is
   not unique alone (`[product, version]`).
 - **Every object needs a key.** When no single value is stated every time, key on the
-  combination that is (`[product, version]`), or, for a thing one section introduces, on the page
-  and the heading it comes from (`[source_url, heading]`). Records keyed that way stay separate
-  per section, so a thing described in several sections may appear more than once.
+  combination that is (`[product, version]`). For a thing a section of a page introduces, with no
+  such value, key on where it is introduced, `[source_url, section]`, two required text fields
+  described as:
+  - `source_url`: the chunk's `Source:` line, as written;
+  - `section`: the full path of headings the thing sits under, from the page title down to the
+    nearest heading above it, joined with ` > ` (`Install > Mobile > Examples`), read from the
+    chunk's `Page:` / `Section:` line and the headings in its text; the page title alone when the
+    thing comes before any heading. The nearest heading alone is not enough: two sections of one
+    page often share a heading (`Mobile > Examples` and `Desktop > Examples`).
+
+  This key suits only a type that one section introduces at most once. When a section can
+  introduce several things of the type (two limits in one `Examples` section), add the value
+  that tells them apart, such as the thing's name (`[source_url, section, name]`). Records keyed
+  this way stay separate per section, so a thing described in several sections may appear more
+  than once.
 - **Settle keys in the pilot.** A key can never be removed later, and changing one needs the
   stored records to be distinct under the new key — `xmemcli schema dry-run` says whether they
   are. A documentation corpus mentions the same things in many sections, so the pilot is the
@@ -354,9 +366,10 @@ say the plan's limit is reached, point at the Console, and stop — never delete
 room.
 
 If the create is refused because an object has no primary key, give that object one by the key
-rules above and create again. A warning that key fields were stored as required needs no fix:
-mark them `required: true` in `<run>/<instance-slug>.xmd.yml` too, so the file matches the
-instance.
+rules above and create again. Key fields are always stored as required, and the create may warn
+that it made some required: mark every key field `required: true` in
+`<run>/<instance-slug>.xmd.yml`, so the file matches the instance whether or not a warning was
+shown.
 
 Then write the pilot chunks for real to every chosen instance, waiting for each:
 
@@ -474,9 +487,11 @@ the Console shows what the run used.
 - **`failed`** — list the chunk ids and errors; the same command retries them. A write that keeps
   failing with the same error needs a look at that one chunk.
 - **`refused`** — nothing of that write was stored: a record extracted from the chunk leaves out a
-  key part or a required field, or would clear a required field. The report lists each under
+  key part or a required field, or would clear a required field. The report lists them under
   `refused`, including those held from earlier runs, with the server's message (one line per
-  incomplete record, with its fix) and those records under `records_to_fix`. The same text gets
+  incomplete record, with its fix) and those records under `records_to_fix`; it lists at most
+  20, `refused_count` gives how many there are, and the run's state log (`log` in the report)
+  holds every one, so work through them all. The same text gets
   the same answer, so a refused chunk is not sent again on its own. For each record it names:
   - **the chunk states what is missing** → the description that should carry it is too narrow:
     propose the fix as in [step 8](#8-verify), then send the chunk again with
