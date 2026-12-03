@@ -403,8 +403,9 @@ Check, and say what you see:
   refuses such a write (`refused`, below). Fix the key or the description that should fill it.
 - **`refused`** — nothing of that write was stored: a record extracted from the chunk leaves out
   a key part or a required field, or would clear a required field. The report lists the chunk
-  under `refused` with the server's message, one line per record with its fix, and those records
-  under `records_to_fix`, each with what is `missing` and what it `would_clear`. A key part or
+  under `refused` with the server's message, which gives a line with its fix for each of up to 20
+  incomplete records, and those records under `records_to_fix` (up to 100 a write, with
+  `more_incomplete_records` counting the rest), each with what is `missing` and what it `would_clear`. A key part or
   required field the chunk states needs a description that makes extraction state it; one the
   docs do not state every time the thing is mentioned does not belong in the key, or should not be
   required (see [Keys](#keys-settle-them-in-the-pilot)). A required field a record would clear
@@ -492,12 +493,12 @@ the Console shows what the run used.
   failing with the same error needs a look at that one chunk.
 - **`refused`** — nothing of that write was stored: a record extracted from the chunk leaves out a
   key part or a required field, or would clear a required field. The report lists them under
-  `refused`, including those held from earlier runs, with the server's message (one line per
-  incomplete record, with its fix) and those records under `records_to_fix`; it lists at most
-  20 chunks, `refused_count` gives how many there are, and the run's state log (`log` in the
-  report) holds every one, so work through them all. Apart from that, the server lists a bounded
-  number of incomplete records per write: a chunk with more gives `more_incomplete_records`, the
-  count it did not list. A refused chunk is held: it is not sent again on its own while its text
+  `refused`, including those held from earlier runs, with the server's message (a line with its
+  fix for each of up to 20 incomplete records) and those records under `records_to_fix`; it lists
+  at most 20 chunks, `refused_count` gives how many there are, and the run's state log (`log` in
+  the report) holds every one, so work through them all. Apart from that, the server lists up to
+  100 incomplete records a write: a chunk with more gives `more_incomplete_records`, the count it
+  did not list. A refused chunk is held: it is not sent again on its own while its text
   is unchanged. For each record it names:
   - **the chunk states what is missing** → the description that should carry it is too narrow:
     propose the fix as in [step 8](#8-verify), then send the chunk again with
