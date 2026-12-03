@@ -52,7 +52,8 @@ default; a write may not clear a required field. A write that breaks this is ref
 nothing of it is stored: `write` answers with status `rejected`, an `error` that gives one line per
 incomplete record with its fix, and the same facts under `rejection`; for `write_async`,
 `write_status` reports it `failed` with that error. Ask the user for what is missing, or leave that
-record out, and send the whole write again; the same write sent unchanged is refused again. When
+record out, and send the whole write again; do not resend it unchanged before fixing what the
+refusal names. When
 you cannot state every key field of what you save (a person known only by first name), use
 `write`, so a refusal comes back at once.
 

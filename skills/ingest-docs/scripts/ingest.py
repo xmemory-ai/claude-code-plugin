@@ -49,6 +49,7 @@ import sys
 import threading
 import time
 import traceback
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -74,7 +75,8 @@ REFUSED_NEXT = (
     "--resend-refused; if the text does not state it, change the description so extraction leaves such a record "
     "out, then rerun with --resend-refused to store the chunk's other records, and to store that record too, ask "
     "the user for what is missing and write it by its whole key with `xmemcli --json --instance-id <id> write "
-    "--mutations-file <file>`"
+    "--mutations-file <file>`; if a record would clear a required field, change the description so extraction "
+    "gives that field a value or leaves it out to keep the stored one, then rerun with --resend-refused"
 )
 # Pause before asking again for a finished write's report, times the attempt.
 REPORT_RETRY_SECONDS = 5
@@ -839,6 +841,9 @@ FENCE_OPEN = re.compile(r"^\s*(`{3,}|~{3,})")
 # A closing run of #s only counts after whitespace, so "## Using C#" keeps its "#".
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
 TABLE_LINE = re.compile(r"^\s*\|")
+# A Setext heading's underline: `===` makes the paragraph line above it a level-1 heading, `---` a level-2 one.
+SETEXT_UNDERLINE = re.compile(r"^ {0,3}(=+|-{2,})[ \t]*$")
+LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s")
 TABLE_SEPARATOR = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
 # MDX module lines: `import X from "pkg"`, `import "pkg"`, `export const ...`. The quotes keep an
 # ordinary sentence that starts with "import ... from" out of it.
@@ -853,6 +858,8 @@ class Block:
     text: str
     level: int = 0
     title: str = ""
+    # The titles of the headings this block sits under, outermost first (`qualify_headings`).
+    chain: tuple[str, ...] = ()
 
 
 def clean_heading(raw: str) -> str:
@@ -911,6 +918,16 @@ def parse_blocks(markdown: str) -> list[Block]:
                 j += 1
             blocks.append(Block("table", "\n".join(lines[i:j])))
             i = j
+            continue
+        setext = SETEXT_UNDERLINE.match(line) if paragraph else None
+        if setext and not any(LIST_ITEM.match(p) for p in paragraph):
+            # A Setext heading: the paragraph above the underline is its title, so a raw Markdown page that marks its
+            # sections this way keys them apart as an ATX one does.
+            title = " ".join(p.strip() for p in paragraph)
+            paragraph.clear()
+            level = 1 if setext.group(1).startswith("=") else 2
+            blocks.append(Block("heading", f"{'#' * level} {title}", level, clean_heading(title)))
+            i += 1
             continue
         if not line.strip():
             flush()
@@ -975,6 +992,8 @@ class Unit:
     path: list[str]
     blocks: list[Block]
     part: tuple[int, int] | None = None
+    # For a part after the first, the headings its first block sits under, outermost first (`split_unit`).
+    trail: list[str] | None = None
 
     @property
     def length(self) -> int:
@@ -1118,12 +1137,12 @@ def page_units(blocks: list[Block], max_chars: int) -> list[Unit]:
             pending.extend(unit.blocks)
             continue
         if pending:
-            unit = Unit(unit.path, pending + unit.blocks, unit.part)
+            unit = Unit(unit.path, pending + unit.blocks, unit.part, unit.trail)
             pending = []
         merged.append(unit)
     if pending and merged:
         last = merged[-1]
-        merged[-1] = Unit(last.path, last.blocks + pending, last.part)
+        merged[-1] = Unit(last.path, last.blocks + pending, last.part, last.trail)
     elif pending:
         merged.append(Unit([], pending))
     return merged
@@ -1135,10 +1154,32 @@ def split_unit(unit: Unit, max_chars: int) -> list[Unit]:
     parts = pack_blocks(unit.blocks, max_chars)
     if len(parts) == 1:
         return [Unit(unit.path, parts[0])]
-    return [Unit(unit.path, part, (i + 1, len(parts))) for i, part in enumerate(parts)]
+    # The headings in force where each part starts, followed through the parts in order: a heading sets them, and
+    # any other block, a piece of a split one included, leaves them as they are.
+    first = unit.blocks[0] if unit.blocks else None
+    running = list(first.chain) if first is not None and first.kind != "heading" else []
+    units = []
+    for i, part in enumerate(parts):
+        lead = part[0] if part else None
+        trail = list(lead.chain) if lead is not None and lead.kind == "heading" else list(running)
+        units.append(Unit(unit.path, part, (i + 1, len(parts)), trail))
+        for block in part:
+            if block.kind == "heading":
+                running = [*block.chain, block.title]
+    return units
 
 
 def section_label(units: list[Unit]) -> str:
+    if len(units) == 1 and units[0].part is not None and units[0].part[0] > 1:
+        # A later part starts inside its section: its breadcrumb is the whole path of headings above its first
+        # block, which its text may not repeat.
+        k, n = units[0].part
+        trail = units[0].trail if units[0].trail is not None else units[0].path
+        return f"{' > '.join(trail)} (part {k} of {n})".strip()
+    if not units[0].path:
+        # Text before the page's first heading sits under the page title alone, whatever section is packed after it:
+        # the breadcrumb names none, and each section after it names itself in its heading line.
+        return f"(part {units[0].part[0]} of {units[0].part[1]})" if len(units) == 1 and units[0].part else ""
     paths = [u.path for u in units if u.path]
     if not paths:
         label = ""
@@ -1204,8 +1245,42 @@ def pack_units(units: list[Unit], max_chars: int) -> list[list[Unit]]:
     return groups
 
 
-def chunk_page(markdown: str, title_hint: str, max_chars: int) -> tuple[str, list[tuple[str, str]]]:
-    """Return the page title and its chunks as (section label, body)."""
+def folded_heading(text: str) -> str:
+    """A heading path as key matching may read it: accents, case, spacing and punctuation dropped, so two headings
+    that differ in those alone count as one."""
+    folded = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c)).casefold()
+    return " > ".join(re.sub(r"[\W_]+", "", part) for part in folded.split(" > "))
+
+
+def qualify_headings(blocks: list[Block], title: str) -> None:
+    """Give every heading its whole path and every block the headings above it, so a write's text names the full
+    path of each section it holds, however the page is chunked. A path the page has already used (the page title
+    included, the section of text before any heading), compared as `folded_heading` reads it, takes the first free
+    ` (n)` on its last heading, so each section's path is unique on the page."""
+    stack: list[tuple[int, str]] = []
+    used = {folded_heading(title)} if title else set()
+    for block in blocks:
+        if block.kind != "heading":
+            block.chain = tuple(name for _, name in stack)
+            continue
+        while stack and stack[-1][0] >= block.level:
+            stack.pop()
+        parents = [name for _, name in stack]
+        name, n = block.title, 1
+        while folded_heading(" > ".join([*parents, name])) in used:
+            n += 1
+            name = f"{block.title} ({n})"
+        used.add(folded_heading(" > ".join([*parents, name])))
+        block.title, block.chain = name, tuple(parents)
+        block.text = f"{'#' * block.level} {' > '.join([*parents, name])}"
+        stack.append((block.level, name))
+
+
+def chunk_page(
+    markdown: str, title_hint: str, max_chars: int, fallback_title: str = ""
+) -> tuple[str, list[tuple[str, str]]]:
+    """Return the page title and its chunks as (section label, body). ``fallback_title`` is the title a page with
+    none of its own is given, so a heading named like it is told apart from the text before any heading."""
     text, front_title = normalise(markdown)
     blocks = parse_blocks(text)
     title = ""
@@ -1217,6 +1292,7 @@ def chunk_page(markdown: str, title_hint: str, max_chars: int) -> tuple[str, lis
     title = title or title_hint or front_title
     if not blocks:
         return title, []
+    qualify_headings(blocks, title or fallback_title)
     if blocks_length(blocks) <= max_chars:
         return title, [("", join_blocks(blocks))]
     chunks = []
@@ -1319,7 +1395,7 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
         if page["key"] not in bodies:
             continue
         markdown, html_title = bodies[page["key"]]
-        title, sections = chunk_page(markdown, page.get("title") or html_title, max_chars)
+        title, sections = chunk_page(markdown, page.get("title") or html_title, max_chars, fallback_title(page["url"]))
         title = title or html_title or fallback_title(page["url"])
         if not sections:
             empty_pages += 1
@@ -1585,8 +1661,10 @@ def write_refusal(doc: Any) -> tuple[str, dict[str, Any]] | None:
 
     The server refuses a write that leaves out a key part or a required field, or would clear a
     required field, and stores nothing of it: its error message gives one line per incomplete
-    record with its fix, and its `rejection` holds the same facts as fields. Sending the same text
-    again gets the same answer, so a refused write is never sent again as it is. The rejection sits
+    record with its fix, and its `rejection` holds the same facts as fields. A refused write is held:
+    it is not sent again while its text is unchanged, unless --resend-refused or --force asks, since
+    an unchanged text is likely refused again (a would-clear refusal also depends on what the
+    instance holds). The rejection sits
     in the error's `details`, on an HTTP error and on a write's status alike, and beside the message
     in an error document.
     """
@@ -1800,8 +1878,8 @@ class Writer:
                     pilot = self.report(task, functools.partial(self.completed_write, task, write_id)) if self.sync else None
                     return Outcome(task, "completed", write_id, pilot=pilot)
             elif state == "refused":
-                # Nothing of it was stored, and the same text gets the same answer: it is sent again
-                # only under --force, once what the rejection names is fixed.
+                # Nothing of it was stored, and it is held: sent again only under --force or
+                # --resend-refused, once what the rejection names is fixed.
                 self.log(task, "refused", write_id, error, task.rejection)
                 if not self.force:
                     return Outcome(task, "refused", write_id, error, rejection=task.rejection)
@@ -1856,7 +1934,7 @@ class Writer:
             if state == "stopped":
                 return Outcome(task, "stopped", write_id)
             if state == "refused":
-                # Never sent again as it is: the same text gets the same answer.
+                # Held: not sent again while its text is unchanged, unless asked to.
                 self.log(task, "refused", write_id, error, task.rejection)
                 return Outcome(task, "refused", write_id, error, rejection=task.rejection)
             self.log(task, "failed", write_id, error)
@@ -2144,9 +2222,16 @@ def state_by_instance(run: Run) -> dict[str, dict[str, dict[str, Any]]]:
         earlier = rows.get(row["chunk"])
         if row["status"] in ("failed", "refused") and earlier is not None:
             if earlier["hash"] != row["hash"]:
-                continue  # a different version that failed was never stored; the earlier one still is
+                # A different version that failed was never stored; the earlier one still is. A refused one is held
+                # beside it, so the same text is not sent again on a plain rerun (`write_locked`).
+                if row["status"] == "refused":
+                    rows[row["chunk"]] = {**earlier, "refused_version": row}
+                continue
             if stored.get(key, {}).get("hash") == row["hash"]:
-                rows[row["chunk"]] = stored[key]  # this version was stored before the rewrite failed
+                # This version was stored before the rewrite failed; a refused rewrite is marked, so the explicit
+                # --resend-refused its report points at sends it again, while an ordinary rerun keeps the stored one.
+                refused = row["status"] == "refused" or bool(earlier.get("refused_rewrite"))
+                rows[row["chunk"]] = {**stored[key], "refused_rewrite": True} if refused else stored[key]
                 continue
         if row["status"] == "completed":
             stored[key] = row
@@ -2220,12 +2305,18 @@ def refused_entry(chunk: str, instance: str, row: dict[str, Any]) -> dict[str, A
     the log."""
     rejection = row.get("rejection") or {}
     records = rejection.get("records") if isinstance(rejection.get("records"), list) else []
-    return {
+    entry = {
         "chunk": chunk,
         "instance": instance,
         "error": row.get("error", ""),
         "records_to_fix": [r for r in records if isinstance(r, dict) and r.get("status") == "incomplete"],
     }
+    # The server lists a bounded number of incomplete records per write and counts the rest; the count is kept, so a
+    # dense chunk's report says how many records it does not show.
+    more = rejection.get("more_incomplete_records")
+    if isinstance(more, int) and not isinstance(more, bool) and more > 0:
+        entry["more_incomplete_records"] = more
+    return entry
 
 
 def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Namespace) -> int:
@@ -2241,9 +2332,12 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
         for instance in instances:
             row = latest.get(instance, {}).get(chunk["id"])
             status = row["status"] if row and row["hash"] == chunk["hash"] else None
+            refused_version = (row or {}).get("refused_version")
+            if status is None and refused_version and refused_version.get("hash") == chunk["hash"]:
+                status, row = "refused", refused_version  # this text was refused over the version still stored
             if status == "sending":
                 status = "unknown"  # the run stopped while this write was leaving: it may have landed
-            if status == "completed" and not args.force:
+            if status == "completed" and not args.force and not (args.resend_refused and row.get("refused_rewrite")):
                 counts[instance]["already_written"] += 1
                 continue
             if status == "refused" and not (args.force or args.resend_refused):
@@ -2473,6 +2567,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             row = rows.get(chunk["id"])
             if row is None:
                 states["not_written"] += 1
+            elif row.get("refused_version", {}).get("hash") == chunk["hash"] and row["hash"] != chunk["hash"]:
+                states["refused"] += 1  # this text was refused over the version still stored
             elif row["hash"] != chunk["hash"]:
                 states["outdated"] += 1  # an earlier version of this chunk was written
             else:

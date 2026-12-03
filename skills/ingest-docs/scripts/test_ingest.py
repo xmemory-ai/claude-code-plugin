@@ -21,6 +21,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
@@ -181,6 +182,20 @@ def page(title: str, sections: dict[str, str]) -> str:
     return "\n".join(parts)
 
 
+def section_of(text: str, marker: str, title: str) -> str:
+    """A record's `section` as the skill defines it, read from the write alone: the nearest heading above the
+    marker, as the chunk writes it; else the `Section:` line without its part note; else the page title."""
+    head, _, rest = text.partition("\n\n")
+    above = rest[: rest.index(marker)]
+    headings = [line.lstrip("#").strip() for line in above.splitlines() if re.match(r"#{1,6} ", line)]
+    if headings:
+        return headings[-1]
+    first = head.splitlines()[0]
+    if " > Section: " in first:
+        return re.sub(r" ?\(part \d+ of \d+\)$", "", first.split(" > Section: ", 1)[1]) or title
+    return title
+
+
 class ChunkingTests(unittest.TestCase):
     def test_small_page_is_one_chunk_with_its_breadcrumb(self) -> None:
         title, chunks = ingest.chunk_page("# Limits\n\nEach workspace has 8 seats.\n", "", 6000)
@@ -260,6 +275,89 @@ class ChunkingTests(unittest.TestCase):
     def test_a_trailing_hash_that_is_part_of_the_name_stays(self) -> None:
         blocks = ingest.parse_blocks("## Using C#\n\n## Closing hashes ##\n")
         self.assertEqual([b.title for b in blocks], ["Using C#", "Closing hashes"])
+
+    def test_a_limit_in_a_split_deep_section_is_found_under_its_whole_path(self) -> None:
+        # Two parallel branches share their deepest heading. Each limit sits deep in a section too large for one
+        # chunk, so a later part starts in the middle of it: every write must still say which branch it belongs to.
+        filler = "Requests are counted per workspace and reset every minute. " * 40
+        def branch(name: str, limit: int) -> str:
+            return f"#### {name}\n\n##### Examples\n\n{filler}\n\nThe {name} limit is {limit} per second.\n\n"
+        markdown = "# Install\n\n## API\n\n### Limits\n\n" + branch("Mobile", 5) + branch("Desktop", 9)
+        title, chunks = ingest.chunk_page(markdown, "", 2000)
+        found = {}
+        for label, body in chunks:
+            text = ingest.render_chunk(title, label, "https://docs.example/install", body)
+            for limit in (5, 9):
+                if f"limit is {limit} per second" in text:
+                    found[limit] = section_of(text, f"limit is {limit} per second", title)
+        self.assertEqual(found, {5: "API > Limits > Mobile > Examples", 9: "API > Limits > Desktop > Examples"})
+
+    def test_two_sibling_sections_with_one_heading_are_told_apart(self) -> None:
+        markdown = "# Install\n\n## Limits\n\n### Examples\n\nThe limit is 5.\n\n### Examples\n\nThe limit is 9.\n"
+        title, chunks = ingest.chunk_page(markdown, "", 6000)
+        text = ingest.render_chunk(title, chunks[0][0], "https://docs.example/install", chunks[0][1])
+        self.assertEqual(section_of(text, "The limit is 5.", title), "Limits > Examples")
+        self.assertEqual(section_of(text, "The limit is 9.", title), "Limits > Examples (2)")
+
+    def test_headings_that_differ_in_case_or_punctuation_alone_are_told_apart(self) -> None:
+        markdown = "# Guide\n\n## Rate limits\n\nfirst\n\n## rate-limits:\n\nsecond\n\n## Rate limits (2)\n\nthird\n"
+        title, chunks = ingest.chunk_page(markdown, "", 6000)
+        text = ingest.render_chunk(title, chunks[0][0], "https://docs.example/guide", chunks[0][1])
+        sections = [section_of(text, word, title) for word in ("first", "second", "third")]
+        folded = [ingest.folded_heading(section) for section in sections]
+        self.assertEqual(len(set(folded)), 3, sections)
+
+    def test_a_heading_named_like_the_page_is_told_apart_from_the_text_before_any_heading(self) -> None:
+        markdown = "---\ntitle: Limits\n---\nIntro text.\n\n## Limits\n\nThe limit is 5.\n"
+        title, chunks = ingest.chunk_page(markdown, "", 6000)
+        text = ingest.render_chunk(title, chunks[0][0], "https://docs.example/limits", chunks[0][1])
+        self.assertEqual(section_of(text, "Intro text.", title), "Limits")
+        self.assertEqual(section_of(text, "The limit is 5.", title), "Limits (2)")
+
+    def test_a_section_key_is_unique_on_a_page_however_it_is_chunked(self) -> None:
+        # Every block's section, read from the write that carries it, names one section of the page only.
+        filler = "word " * 200
+        markdown = "# Docs\n\nmarker-intro before any heading.\n\n" + "".join(
+            f"## Part {p}\n\n" + "".join(f"### Examples\n\n{filler}marker-{p}-{e}\n\n" for e in range(3))
+            for p in range(3)
+        )
+        for size in (300, 600, 1500, 6000):
+            title, chunks = ingest.chunk_page(markdown, "", size)
+            seen = {}
+            for label, body in chunks:
+                text = ingest.render_chunk(title, label, "https://docs.example/docs", body)
+                if "marker-intro" in text:
+                    seen["intro"] = ingest.folded_heading(section_of(text, "marker-intro", title))
+                for p in range(3):
+                    for e in range(3):
+                        if f"marker-{p}-{e}" in text:
+                            seen[(p, e)] = ingest.folded_heading(section_of(text, f"marker-{p}-{e}", title))
+            self.assertEqual(len(seen), 10, size)
+            self.assertEqual(len(set(seen.values())), 10, (size, seen))
+            self.assertEqual(seen["intro"], ingest.folded_heading("Docs"), size)
+
+    def test_text_before_the_first_heading_keeps_the_page_title_whatever_is_packed_after_it(self) -> None:
+        markdown = "# Guide\n\nIntro limit is 3.\n\n## Alpha\n\nAlpha limit is 5.\n\n## Beta\n\n" + "word " * 400 + "\n"
+        for size in (300, 600, 1500, 6000):
+            title, chunks = ingest.chunk_page(markdown, "", size)
+            found = {}
+            for label, body in chunks:
+                text = ingest.render_chunk(title, label, "https://docs.example/guide", body)
+                for marker in ("Intro limit is 3.", "Alpha limit is 5."):
+                    if marker in text:
+                        found[marker] = section_of(text, marker, title)
+            self.assertEqual(found, {"Intro limit is 3.": "Guide", "Alpha limit is 5.": "Alpha"}, size)
+
+    def test_setext_headings_are_headings(self) -> None:
+        markdown = "# Guide\n\n## Limits\n\nMobile\n------\n\nThe limit is 5.\n\nDesktop\n-------\n\nThe limit is 9.\n"
+        title, chunks = ingest.chunk_page(markdown, "", 6000)
+        text = ingest.render_chunk(title, chunks[0][0], "https://docs.example/guide", chunks[0][1])
+        self.assertEqual(section_of(text, "The limit is 5.", title), "Mobile")
+        self.assertEqual(section_of(text, "The limit is 9.", title), "Desktop")
+        blocks = ingest.parse_blocks("- one item\n---\n\nplain\n")
+        self.assertNotIn("heading", [b.kind for b in blocks])
+        title_block = ingest.parse_blocks("Overview\n========\n\ntext\n")[0]
+        self.assertEqual((title_block.kind, title_block.level, title_block.title), ("heading", 1, "Overview"))
 
     def test_crlf_and_lf_copies_of_a_page_chunk_the_same(self) -> None:
         lf = "---\ntitle: T\n---\n# T\n\n## A\n\n" + "a " * 800 + "\n\n## B\n\n" + "b " * 800 + "\n"
@@ -764,6 +862,12 @@ class WriteLoopTests(unittest.TestCase):
         _, status = run_main(["status", "--run", self.run_dir])
         self.assertEqual(status["instances"][INSTANCE]["refused"], 1)
 
+    def test_a_refusal_keeps_the_count_of_incomplete_records_the_server_did_not_list(self) -> None:
+        listed = {"stored": False, "records_to_fix": 101, "records": [{"status": "incomplete", "missing": []}]}
+        entry = ingest.refused_entry("c1", INSTANCE, {"rejection": {**listed, "more_incomplete_records": 100}})
+        self.assertEqual(entry["more_incomplete_records"], 100)
+        self.assertNotIn("more_incomplete_records", ingest.refused_entry("c1", INSTANCE, {"rejection": listed}))
+
     def test_a_write_refused_as_it_is_sent_is_not_sent_again(self) -> None:
         self.mode("refused_at_once")
         chunk = self.first_chunk()
@@ -782,11 +886,13 @@ class WriteLoopTests(unittest.TestCase):
         self.write("--chunks", chunk, "--status-timeout", "1")
         self.mode("refused")
         code, report = self.write("--chunks", chunk)
+        self.assertEqual(code, 1)
         self.assertEqual(report["instances"][INSTANCE]["refused"], 1)
         self.assertEqual(self.calls("--no-wait"), 1)
 
     def test_a_refused_chunk_is_sent_again_with_resend_refused(self) -> None:
-        # Once the instance's description makes extraction state what the refusal named.
+        # The fake CLI accepting the resend stands for an instance description changed so that extraction now
+        # states what the refusal named.
         self.mode("refused")
         chunk = self.first_chunk()
         self.write("--chunks", chunk)
@@ -821,11 +927,61 @@ class WriteLoopTests(unittest.TestCase):
         self.write("--chunks", chunk)
         self.mode("refused")
         code, report = self.write("--chunks", chunk, "--force")
+        self.assertEqual(code, 1)
         self.assertEqual(report["instances"][INSTANCE]["refused"], 1)
         self.mode("ok")
         code, report = self.write("--chunks", chunk)
+        self.assertEqual(code, 0)
         self.assertEqual(report["instances"][INSTANCE]["already_written"], 1)
         self.assertEqual(self.calls("--no-wait"), 2)
+
+    def test_a_refused_changed_version_is_held_over_the_stored_one(self) -> None:
+        # Stored version 1, refused version 2: a plain rerun holds version 2 and reports it, --resend-refused sends it.
+        (self.docs / "beta.md").write_text(page("Beta", {"Usage": "Beta allows 10 seats. " * 5}))
+        run_main(["prepare", "--run", self.run_dir])
+        self.write("--all")
+        (self.docs / "beta.md").write_text(page("Beta", {"Usage": "Beta allows 20 seats. " * 5}))
+        run_main(["prepare", "--run", self.run_dir])
+        self.mode("refused_at_once")
+        code, report = self.write("--all")
+        self.assertEqual((code, report["instances"][INSTANCE]["refused"]), (1, 1))
+        sent = self.calls("--no-wait")
+        self.mode("ok")
+        code, report = self.write("--all")
+        self.assertEqual((code, report["instances"][INSTANCE]["refused"], report["refused_count"]), (1, 1, 1))
+        self.assertEqual(self.calls("--no-wait"), sent)
+        code, report = self.write("--all", "--resend-refused")
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
+        self.assertEqual(self.calls("--no-wait"), sent + 1)
+
+    def test_a_failed_rewrite_after_a_refused_one_keeps_the_resend(self) -> None:
+        chunk = self.first_chunk()
+        self.write("--chunks", chunk)
+        self.mode("refused")
+        self.write("--chunks", chunk, "--force")
+        self.mode("bad_request")
+        self.write("--chunks", chunk, "--force")
+        self.mode("ok")
+        code, report = self.write("--chunks", chunk, "--resend-refused")
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
+
+    def test_a_refused_rewrite_of_the_same_text_is_sent_again_with_resend_refused(self) -> None:
+        # The report of a refused forced rewrite points at --resend-refused, so that sends it; a plain rerun keeps
+        # the version stored before. The fake CLI accepting it stands for the description fixed in between.
+        chunk = self.first_chunk()
+        self.write("--chunks", chunk)
+        self.mode("refused")
+        code, report = self.write("--chunks", chunk, "--force")
+        self.assertEqual(code, 1)
+        self.assertIn("--resend-refused", report["refused_next"])
+        self.mode("ok")
+        code, report = self.write("--chunks", chunk, "--resend-refused")
+        self.assertEqual(code, 0)
+        self.assertEqual(report["instances"][INSTANCE]["completed"], 1)
+        self.assertEqual(self.calls("--no-wait"), 3)
+        code, report = self.write("--chunks", chunk, "--resend-refused")
+        self.assertEqual(report["instances"][INSTANCE]["already_written"], 1)
+        self.assertEqual(self.calls("--no-wait"), 3)
 
     def test_a_pilot_write_still_in_flight_is_followed_by_its_id_not_sent_again(self) -> None:
         # The server is still extracting when the wait runs out: the write keeps its id, and the
