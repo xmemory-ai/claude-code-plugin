@@ -36,6 +36,7 @@ import concurrent.futures
 import functools
 import hashlib
 import html
+import importlib.util
 import http.client
 import json
 import math
@@ -844,6 +845,7 @@ TABLE_LINE = re.compile(r"^\s*\|")
 # A Setext heading's underline: `===` makes the paragraph line above it a level-1 heading, `---` a level-2 one.
 SETEXT_UNDERLINE = re.compile(r"^ {0,3}(=+|-{2,})[ \t]*$")
 LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s")
+INDENTED_CODE = re.compile(r"^(?: {4}|\t)")
 TABLE_SEPARATOR = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
 # MDX module lines: `import X from "pkg"`, `import "pkg"`, `export const ...`. The quotes keep an
 # ordinary sentence that starts with "import ... from" out of it.
@@ -858,8 +860,17 @@ class Block:
     text: str
     level: int = 0
     title: str = ""
-    # The titles of the headings this block sits under, outermost first (`qualify_headings`).
+    # A heading's text as the page writes it, anchors and invisible marks aside: what its section is named by.
+    source: str = ""
+    # The source texts of the headings this block sits under, outermost first (`qualify_headings`).
     chain: tuple[str, ...] = ()
+
+
+def source_heading(raw: str) -> str:
+    """A heading's text as written, so inline code and the like (`` `GET /projects/<project-id>` ``) stay whole; only
+    a trailing anchor (`{#id}`), a pilcrow and invisible marks go."""
+    text = re.sub(r"\{#[^}]*\}\s*$", "", re.sub(r"\s*\u00b6\s*$", "", INVISIBLE.sub("", raw)))
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def clean_heading(raw: str) -> str:
@@ -900,7 +911,8 @@ def parse_blocks(markdown: str) -> list[Block]:
         heading = HEADING.match(line)
         if heading:
             flush()
-            blocks.append(Block("heading", line.strip(), len(heading.group(1)), clean_heading(heading.group(2))))
+            blocks.append(Block("heading", line.strip(), len(heading.group(1)), clean_heading(heading.group(2)),
+                                source_heading(heading.group(2))))
             i += 1
             continue
         if "|" in line and i + 1 < len(lines) and "|" in lines[i + 1] and TABLE_SEPARATOR.match(lines[i + 1]):
@@ -920,13 +932,15 @@ def parse_blocks(markdown: str) -> list[Block]:
             i = j
             continue
         setext = SETEXT_UNDERLINE.match(line) if paragraph else None
-        if setext and not any(LIST_ITEM.match(p) for p in paragraph):
+        # Only paragraph text takes an underline: a run that starts as indented code, or holds a list item, does not.
+        if setext and not INDENTED_CODE.match(paragraph[0]) and not any(LIST_ITEM.match(p) for p in paragraph):
             # A Setext heading: the paragraph above the underline is its title, so a raw Markdown page that marks its
             # sections this way keys them apart as an ATX one does.
             title = " ".join(p.strip() for p in paragraph)
             paragraph.clear()
             level = 1 if setext.group(1).startswith("=") else 2
-            blocks.append(Block("heading", f"{'#' * level} {title}", level, clean_heading(title)))
+            heading_line = f"{'#' * level} {title}"
+            blocks.append(Block("heading", heading_line, level, clean_heading(title), source_heading(title)))
             i += 1
             continue
         if not line.strip():
@@ -1165,7 +1179,7 @@ def split_unit(unit: Unit, max_chars: int) -> list[Unit]:
         units.append(Unit(unit.path, part, (i + 1, len(parts)), trail))
         for block in part:
             if block.kind == "heading":
-                running = [*block.chain, block.title]
+                running = [*block.chain, block.source]
     return units
 
 
@@ -1245,18 +1259,29 @@ def pack_units(units: list[Unit], max_chars: int) -> list[list[Unit]]:
     return groups
 
 
+def _unaccent_table() -> dict[int, str]:
+    """PostgreSQL's unaccent rules (pg_unaccent.py beside this script), loaded by path so `python -I` finds them."""
+    spec = importlib.util.spec_from_file_location("pg_unaccent", Path(__file__).with_name("pg_unaccent.py"))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.TABLE
+
+
+UNACCENT = _unaccent_table()
+
+
 def folded_heading(text: str) -> str:
-    """A heading path as key matching may read it: accents, case, spacing and punctuation dropped, so two headings
-    that differ in those alone count as one."""
-    folded = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c)).casefold()
-    return " > ".join(re.sub(r"[\W_]+", "", part) for part in folded.split(" > "))
+    """A section name as xmemory's key matching reads it, `lower(trim(unaccent(name)))`: two names this folds alike
+    are one key to it (`Łódź` and `Lodz`, `Café` and `CAFE`), while punctuation and inner spaces still count."""
+    return text.translate(UNACCENT).strip(" ").lower()
 
 
 def qualify_headings(blocks: list[Block], title: str) -> None:
-    """Give every heading its whole path and every block the headings above it, so a write's text names the full
-    path of each section it holds, however the page is chunked. A path the page has already used (the page title
-    included, the section of text before any heading), compared as `folded_heading` reads it, takes the first free
-    ` (n)` on its last heading, so each section's path is unique on the page."""
+    """Give every heading its whole path, in each heading's own text, and every block the headings above it, so a
+    write's text names the full path of each section it holds, however the page is chunked. A path the page has already
+    used (the page title included, the section of text before any heading), compared as `folded_heading` reads it,
+    takes the first free ` (n)` on its last heading, so each section's path is one key on the page."""
     stack: list[tuple[int, str]] = []
     used = {folded_heading(title)} if title else set()
     for block in blocks:
@@ -1266,12 +1291,15 @@ def qualify_headings(blocks: list[Block], title: str) -> None:
         while stack and stack[-1][0] >= block.level:
             stack.pop()
         parents = [name for _, name in stack]
-        name, n = block.title, 1
+        own = block.source or block.title
+        name, n = own, 1
         while folded_heading(" > ".join([*parents, name])) in used:
             n += 1
-            name = f"{block.title} ({n})"
+            name = f"{own} ({n})"
         used.add(folded_heading(" > ".join([*parents, name])))
-        block.title, block.chain = name, tuple(parents)
+        if n > 1:
+            block.title = f"{block.title} ({n})"
+        block.source, block.chain = name, tuple(parents)
         block.text = f"{'#' * block.level} {' > '.join([*parents, name])}"
         stack.append((block.level, name))
 
@@ -2199,9 +2227,16 @@ def state_by_instance(run: Run) -> dict[str, dict[str, dict[str, Any]]]:
     # The version each instance is known to hold, while no other version may have landed since: a
     # failed rewrite of it does not undo that.
     stored: dict[tuple[str, str], dict[str, Any]] = {}
+    # Each text of a chunk the instance refused and has not stored since, by hash, with its refusal: held until that
+    # text completes, whatever is queued, fails or is stored in between (`write_locked`).
+    refusals: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
     for row in read_jsonl(run.state):
         rows = latest.setdefault(row["instance"], {})
         key = (row["instance"], row["chunk"])
+        if row["status"] == "refused":
+            refusals.setdefault(key, {})[row["hash"]] = row
+        elif row["status"] == "completed":
+            refusals.get(key, {}).pop(row["hash"], None)
         if row["status"] == "sending":
             before_sending[key] = (rows.get(row["chunk"]), stored.get(key))
             if stored.get(key, {}).get("hash") != row["hash"]:
@@ -2222,22 +2257,19 @@ def state_by_instance(run: Run) -> dict[str, dict[str, dict[str, Any]]]:
         earlier = rows.get(row["chunk"])
         if row["status"] in ("failed", "refused") and earlier is not None:
             if earlier["hash"] != row["hash"]:
-                # A different version that failed was never stored; the earlier one still is. A refused one is held
-                # beside it, so the same text is not sent again on a plain rerun (`write_locked`).
-                if row["status"] == "refused":
-                    rows[row["chunk"]] = {**earlier, "refused_version": row}
-                continue
+                continue  # a different version that failed was never stored; the earlier one still is
             if stored.get(key, {}).get("hash") == row["hash"]:
-                # This version was stored before the rewrite failed; a refused rewrite is marked, so the explicit
-                # --resend-refused its report points at sends it again, while an ordinary rerun keeps the stored one.
-                refused = row["status"] == "refused" or bool(earlier.get("refused_rewrite"))
-                rows[row["chunk"]] = {**stored[key], "refused_rewrite": True} if refused else stored[key]
+                rows[row["chunk"]] = stored[key]  # this version was stored before the rewrite failed
                 continue
         if row["status"] == "completed":
             stored[key] = row
         elif stored.get(key, {}).get("hash") != row["hash"]:
             stored.pop(key, None)  # a different version may have landed
         rows[row["chunk"]] = row
+    for (instance, chunk), held in refusals.items():
+        if held:
+            rows = latest.setdefault(instance, {})
+            rows[chunk] = {**rows.get(chunk, next(reversed(held.values()))), "refusals": held}
     return latest
 
 
@@ -2332,12 +2364,19 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
         for instance in instances:
             row = latest.get(instance, {}).get(chunk["id"])
             status = row["status"] if row and row["hash"] == chunk["hash"] else None
-            refused_version = (row or {}).get("refused_version")
-            if status is None and refused_version and refused_version.get("hash") == chunk["hash"]:
-                status, row = "refused", refused_version  # this text was refused over the version still stored
+            # This text was refused and not stored since: held, whatever came after it, until --resend-refused (or
+            # --force) sends it, even over the same text stored before a refused rewrite; a plain rerun keeps that
+            # stored text as written.
+            refusal = (row or {}).get("refusals", {}).get(chunk["hash"])
+            if refusal is not None and (args.force or args.resend_refused):
+                status = None
+            elif refusal is not None and status != "completed":
+                counts[instance]["refused"] += 1
+                held_refused.append(refused_entry(chunk["id"], instance, refusal))
+                continue
             if status == "sending":
                 status = "unknown"  # the run stopped while this write was leaving: it may have landed
-            if status == "completed" and not args.force and not (args.resend_refused and row.get("refused_rewrite")):
+            if status == "completed" and not args.force:
                 counts[instance]["already_written"] += 1
                 continue
             if status == "refused" and not (args.force or args.resend_refused):
@@ -2567,8 +2606,10 @@ def cmd_status(args: argparse.Namespace) -> int:
             row = rows.get(chunk["id"])
             if row is None:
                 states["not_written"] += 1
-            elif row.get("refused_version", {}).get("hash") == chunk["hash"] and row["hash"] != chunk["hash"]:
-                states["refused"] += 1  # this text was refused over the version still stored
+            elif chunk["hash"] in row.get("refusals", {}) and not (
+                row["hash"] == chunk["hash"] and row["status"] == "completed"
+            ):
+                states["refused"] += 1  # this text was refused and not stored since
             elif row["hash"] != chunk["hash"]:
                 states["outdated"] += 1  # an earlier version of this chunk was written
             else:

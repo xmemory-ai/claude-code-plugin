@@ -113,11 +113,20 @@ if command == "write-status":
     write_id = rest[1]
     if mode == "fail_status_first" and first("failed_once"):
         out({"write_id": write_id, "write_status": "failed", "error_detail": "extraction failed"})
+    if mode == "fail_status":
+        out({"write_id": write_id, "write_status": "failed", "error_detail": "extraction failed"})
     if mode == "pending":
         out({"write_id": write_id, "write_status": "extracting", "timed_out": True}, 5)
     if mode == "refused":
         out({"write_id": write_id, "write_status": "failed", "error": {
             "code": "VALIDATION_ERROR", "message": REFUSAL, "details": {"rejection": REJECTION}}}, 3)
+    if mode == "refused_would_clear":
+        record = {**REJECTION["records"][0], "action": "update", "missing": [],
+                  "would_clear": [{"field": "city", "kind": "required"}],
+                  "fix": "Give city a value, or leave it out to keep the stored one, and resend the whole write."}
+        out({"write_id": write_id, "write_status": "failed", "error": {
+            "code": "VALIDATION_ERROR", "message": REFUSAL, "details": {"rejection": {**REJECTION, "records": [record]}}}},
+            3)
     if mode == "status_not_found":
         out({"write_id": write_id, "write_status": "not_found"})
     if mode == "in_progress_status":
@@ -356,8 +365,28 @@ class ChunkingTests(unittest.TestCase):
         self.assertEqual(section_of(text, "The limit is 9.", title), "Desktop")
         blocks = ingest.parse_blocks("- one item\n---\n\nplain\n")
         self.assertNotIn("heading", [b.kind for b in blocks])
+        code = ingest.parse_blocks("Intro.\n\n    set SHOW_EXPERIMENTAL=true\n===\n")
+        self.assertNotIn("heading", [b.kind for b in code])
+        self.assertIn("set SHOW_EXPERIMENTAL=true", "\n".join(b.text for b in code))
+        self.assertIn("===", "\n".join(b.text for b in code))
         title_block = ingest.parse_blocks("Overview\n========\n\ntext\n")[0]
         self.assertEqual((title_block.kind, title_block.level, title_block.title), ("heading", 1, "Overview"))
+
+    def test_a_heading_keeps_its_source_text_in_the_section_it_names(self) -> None:
+        markdown = "# API\n\n## `GET /projects/<project-id>`\n\nThe limit is 5 per second.\n"
+        title, chunks = ingest.chunk_page(markdown, "", 6000)
+        text = ingest.render_chunk(title, chunks[0][0], "https://docs.example/api", chunks[0][1])
+        self.assertEqual(section_of(text, "The limit is 5", title), "`GET /projects/<project-id>`")
+
+    def test_sections_the_service_matches_as_one_key_are_told_apart(self) -> None:
+        # The service folds a key as lower(trim(unaccent(...))): Lodz and Łódź are one key to it, Café and CAFE too.
+        markdown = "# Cities\n\n## Lodz\n\nfirst\n\n## Łódź\n\nsecond\n\n## Café\n\nthird\n\n## CAFE\n\nfourth\n"
+        title, chunks = ingest.chunk_page(markdown, "", 6000)
+        text = ingest.render_chunk(title, chunks[0][0], "https://docs.example/cities", chunks[0][1])
+        sections = [section_of(text, word, title) for word in ("first", "second", "third", "fourth")]
+        self.assertEqual(len({ingest.folded_heading(s) for s in sections}), 4, sections)
+        self.assertEqual(ingest.folded_heading("Łódź"), ingest.folded_heading(" LODZ "))
+        self.assertNotEqual(ingest.folded_heading("rate-limits"), ingest.folded_heading("rate limits"))
 
     def test_crlf_and_lf_copies_of_a_page_chunk_the_same(self) -> None:
         lf = "---\ntitle: T\n---\n# T\n\n## A\n\n" + "a " * 800 + "\n\n## B\n\n" + "b " * 800 + "\n"
@@ -868,6 +897,17 @@ class WriteLoopTests(unittest.TestCase):
         self.assertEqual(entry["more_incomplete_records"], 100)
         self.assertNotIn("more_incomplete_records", ingest.refused_entry("c1", INSTANCE, {"rejection": listed}))
 
+    def test_a_refusal_that_would_clear_a_required_field_is_reported_with_its_recovery(self) -> None:
+        self.mode("refused_would_clear")
+        code, report = self.write("--chunks", self.first_chunk())
+        self.assertEqual(code, 1)
+        [refused] = report["refused"]
+        self.assertEqual(refused["records_to_fix"][0]["missing"], [])
+        self.assertEqual(refused["records_to_fix"][0]["would_clear"][0]["field"], "city")
+        # The operator is told to give the field a value or leave it out to keep the stored one, then resend.
+        self.assertIn("would clear a required field", report["refused_next"])
+        self.assertIn("gives that field a value or leaves it out to keep the stored one", report["refused_next"])
+
     def test_a_write_refused_as_it_is_sent_is_not_sent_again(self) -> None:
         self.mode("refused_at_once")
         chunk = self.first_chunk()
@@ -964,6 +1004,32 @@ class WriteLoopTests(unittest.TestCase):
         self.mode("ok")
         code, report = self.write("--chunks", chunk, "--resend-refused")
         self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
+
+    def test_a_resend_that_fails_keeps_a_refused_rewrite_held_for_the_next_resend(self) -> None:
+        chunk = self.first_chunk()
+        self.write("--chunks", chunk)
+        self.mode("refused")
+        self.write("--chunks", chunk, "--force")
+        self.mode("fail_status")
+        code, _ = self.write("--chunks", chunk, "--resend-refused")
+        self.assertEqual(code, 1)
+        self.mode("ok")
+        sent = self.calls("--no-wait")
+        code, report = self.write("--chunks", chunk, "--resend-refused")
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
+        self.assertEqual(self.calls("--no-wait"), sent + 1)
+
+    def test_a_resend_that_fails_keeps_a_first_refusal_held_from_a_plain_rerun(self) -> None:
+        chunk = self.first_chunk()
+        self.mode("refused")
+        self.write("--chunks", chunk)
+        self.mode("fail_status")
+        self.write("--chunks", chunk, "--resend-refused")
+        self.mode("ok")
+        sent = self.calls("--no-wait")
+        code, report = self.write("--chunks", chunk)
+        self.assertEqual((code, report["instances"][INSTANCE]["refused"]), (1, 1))
+        self.assertEqual(self.calls("--no-wait"), sent)
 
     def test_a_refused_rewrite_of_the_same_text_is_sent_again_with_resend_refused(self) -> None:
         # The report of a refused forced rewrite points at --resend-refused, so that sends it; a plain rerun keeps
