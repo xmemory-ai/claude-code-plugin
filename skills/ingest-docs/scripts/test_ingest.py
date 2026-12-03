@@ -746,6 +746,12 @@ class WriteLoopTests(unittest.TestCase):
         self.assertTrue(refused["error"].startswith("Nothing was stored. Incomplete records: 1 of 2."))
         self.assertEqual([r["stated"]["first_name"] for r in refused["records_to_fix"]], ["Lisevka"])
         self.assertIn("--resend-refused", report["refused_next"])
+        # A record the text does not complete: the chunk's other records are stored by a resend once extraction
+        # leaves it out, and the record itself only with what the user gives, written to this instance.
+        self.assertIn("leaves such a record out", report["refused_next"])
+        self.assertIn("ask the user for what is missing", report["refused_next"])
+        self.assertIn("--instance-id <id> write --mutations-file", report["refused_next"])
+        self.assertNotIn("leave it out", report["refused_next"])
         self.assertEqual(self.calls("--no-wait"), 1)
         rows = [json.loads(line) for line in Path(self.run_dir, "state.jsonl").read_text().splitlines()]
         self.assertEqual([row["status"] for row in rows], ["sending", "queued", "refused"])
