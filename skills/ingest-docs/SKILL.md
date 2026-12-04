@@ -39,14 +39,15 @@ Two facts drive the design:
 
 This skill includes [`scripts/ingest.py`](scripts/ingest.py). Resolve that linked resource to its
 absolute installed path; it is `<ingest>` below. Run it with `uv`, which provides Python and the
-script's pinned HTML parser libraries (its lockfile `ingest.py.lock` sits beside it):
+script's pinned parser libraries (its lockfile `ingest.py.lock` sits beside it):
 
 ```bash
 uv run <ingest> <command> ...
 ```
 
-Without `uv`, `python3 <ingest> ...` (3.9 or newer) works for Markdown and plain-text sources;
-an HTML page then fails with a message saying to run it with `uv run`.
+Without `uv`, `python3 <ingest> ...` (3.9 or newer) works for Markdown and plain-text sources
+once `markdown-it-py` is installed for that Python; an HTML page then fails with a message saying
+to run it with `uv run`.
 
 Every command prints one JSON document on stdout and progress lines on stderr. Everything a run
 produces — fetched pages, chunks, the manifest, the write log — lives in its **run directory**.
@@ -202,6 +203,9 @@ Page: <title> > Section: <path>
 Source: <url>
 ```
 
+and keeps the page's text as written, headings included, with a `Section path: <path>` line
+under each heading: the section's full heading path, every heading above it counted.
+
 Report pages loaded, pages that failed (and why — a JavaScript-rendered or signed-in page cannot
 be fetched), the chunk count and sizes. On Windows, a chunk listed under `too_long_for_windows`
 cannot be passed to the CLI: shorten that section in the source before writing. Report
@@ -270,11 +274,11 @@ A primary key is a **unique constraint**: two mentions with the same key values 
   such value, key on where it is introduced, `[source_url, section]`, two required text fields
   described as:
   - `source_url`: the chunk's `Source:` line, as written;
-  - `section`: the section the thing sits in, as the chunk names it: the nearest heading above it
-    in the chunk's text, written out whole (each heading there carries its full path,
-    `API > Limits > Mobile > Examples`); for text before the chunk's first heading, the chunk's
-    `Section:` line without any `(part … of …)` note; the page title when the chunk shows
-    neither. A heading's own title is not enough: two sections of one page often share one
+  - `section`: the section the thing sits in, as the chunk names it: the nearest `Section path:`
+    line above it in the chunk's text, without that label (the chunk writes one under every
+    heading, and at the start of a part that begins inside a section, with the section's full
+    path, `Install > API > Limits > Mobile > Examples`); the page title when there is none above
+    it. A heading's own title is not enough: two sections of one page often share one
     (`Mobile > Examples` and `Desktop > Examples`).
 
   This key suits only a type that one section introduces at most once. When a section can
@@ -283,9 +287,11 @@ A primary key is a **unique constraint**: two mentions with the same key values 
   this way stay separate per section, so a thing described in several sections may appear more
   than once.
 
-  A page can also use one heading path for two sections (two `Limits > Examples`). Each such
-  heading carries the line `(This heading path appears more than once on this page.)` in the
-  chunk, and `prepare` reports those pages. The path cannot tell such sections apart, and neither
+  A page can also use one heading path for two sections (two `Limits > Examples`), or two that
+  xmemory may match as one key (`Łódź` and `Lodz`; paths are compared with case, accents,
+  spacing and punctuation aside, more loosely than xmemory compares keys). Each such section's
+  path line is followed by the line `(This heading path appears more than once on this page.)`
+  in the chunk, and `prepare` reports those pages. The path cannot tell such sections apart, and neither
   can their order on the page, which changes when the page does. Where the corpus repeats a path,
   key any type keyed on its section on a value its records state as well, such as the thing's
   name (`[source_url, section, name]`), marked `required: true`. A write with a record that
