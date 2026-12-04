@@ -160,8 +160,9 @@ uv run <ingest> discover <source>... --run <run>
 
 Show the groups (name, page count, examples) and ask which are in scope — a multi-select when
 there are few groups, free text otherwise. Apply it by running `discover` again with
-`--include TEXT` / `--exclude TEXT` (each matches a substring of a page's URL, group or title;
-repeatable) until the pages in scope are what the user meant: `in_scope_pages` lists them (the
+`--include TEXT` / `--exclude TEXT` (each matches a substring of a page's URL, group or title,
+case aside, or, written `=URL`, the page at exactly that URL alone; repeatable) until the pages
+in scope are what the user meant: `in_scope_pages` lists them (the
 first 60; `pages_file` holds every page with its `in_scope` flag). The run remembers the scope: a
 later `discover` without those flags keeps it, and `--reset-scope` clears it.
 
@@ -212,8 +213,10 @@ Report pages loaded, pages that failed (and why — a JavaScript-rendered or sig
 be fetched), the chunk count and sizes. On Windows, a chunk listed under `too_long_for_windows`
 cannot be passed to the CLI: shorten that section in the source before writing. Report
 `pages_repeating_a_heading_path` too, with a few of its `repeated_heading_paths`: the pages that use
-one heading path for more than one section, which the keys below must allow for. Leave
-`--max-chars` alone unless the pilot gives a reason.
+one heading path for more than one section, which the keys below must allow for, and
+`pages_sharing_a_source` with its `shared_sources`: pages whose `Source:` lines xmemory may read
+as one ([Keys](#keys-settle-them-in-the-pilot)). Leave `--max-chars` alone unless the pilot gives
+a reason.
 
 ## 4. Question analysis
 
@@ -277,16 +280,20 @@ A primary key is a **unique constraint**: two mentions with the same key values 
   such value, key on where it is introduced, `[source_url, section]`, two required text fields
   described as:
   - `source_url`: the chunk's `Source:` line, as written (two pages whose `Source:` lines differ
-    only in case or accents, `/API` and `/api`, read as one to xmemory: `prepare` lists them under
-    `shared_sources` and `write` holds their chunks as it holds a repeated path, below; if they
-    are one page, leave all but one out with `--exclude` and prepare again);
+    only in case, accents or other signs xmemory reads alike, `/API` and `/api` or `/rate–limits`
+    and `/rate-limits`, read as one to xmemory: `prepare` lists them under `shared_sources` and
+    `write` holds their chunks as it holds a repeated path, below; so are pages whose sources
+    differ in punctuation alone, `/v1.10` and `/v11.0`, which xmemory may tell apart; if two are
+    one page, leave all but one out with `--exclude =URL`, its exact URL, and prepare again);
   - `section`: the section the thing sits in, as the chunk names it: the nearest `Section path:`
     line above it in the chunk's text, without that label (the chunk writes one above every
     heading, a thing the heading itself names included, above the text before the page's first
-    heading, `(before any heading)`, and at the start of a part that begins inside a section, with
-    the section's full path, `Install > API > Limits > Mobile > Examples`). A heading's own title is
-    not enough: two sections of one page often share one (`Mobile > Examples` and
-    `Desktop > Examples`).
+    heading, `(before any heading)`, at the start of a part that begins inside a section, and again
+    after any of the page's own text that reads like one, with the section's full path,
+    `Install > API > Limits > Mobile > Examples`). A `Section path:` line inside a code block, a
+    quote, a list or a table, or in a heading's own text, is the page's text, never the section.
+    A heading's own title is not enough: two sections of one page often share one
+    (`Mobile > Examples` and `Desktop > Examples`).
 
   This key suits only a type that one section introduces at most once. When a section can
   introduce several things of the type (two limits in one `Examples` section), add the value
@@ -311,8 +318,9 @@ A primary key is a **unique constraint**: two mentions with the same key values 
   section's key, and the chunk's other records are stored. `write` holds every chunk with a
   repeated path until it is told the keys allow for it: pass `--repeated-paths-keyed` once the
   keys are settled so (the run remembers it for each `--instance` that write names, since each
-  instance has a schema of its own, while that instance's keys stay as they were: a later change
-  to them, or a schema `write` cannot read, holds those chunks again until it is passed again).
+  instance has a schema of its own, for the keys `write` read then: while a later `write` reads
+  other keys, or cannot read the schema, it holds those chunks again; pass it again once the new
+  keys allow for repeated paths too).
 - **Settle keys in the pilot.** A key can never be removed later, and changing one needs the
   stored records to be distinct under the new key — `xmemcli schema dry-run` says whether they
   are. A documentation corpus mentions the same things in many sections, so the pilot is the
@@ -552,9 +560,10 @@ the Console shows what the run used.
   `held_repeated_path_next`. Key every type keyed on its section on a value its records state as
   well ([Keys](#keys-settle-them-in-the-pilot); check the change with `xmemcli schema dry-run`),
   then write again with `--repeated-paths-keyed`, which the run remembers for the instances that
-  write names while their keys stay as they were. A chunk marked `shared_source` comes from a
-  page whose `Source:` line xmemory reads as another page's (`shared_sources` in `prepare`).
-  `status` counts them, by the keys the newest `write` read.
+  write names, for the keys it read then: while a later `write` reads other keys, or cannot read
+  the schema, the chunks are held again. A chunk marked `shared_source` comes from a page whose
+  `Source:` line xmemory may read as another page's (`shared_sources` in `prepare`; one page twice
+  → `--exclude =URL`). `status` counts them, by the keys the newest `write` read.
 - **`pending`** — still processing when the wait ran out; the same command checks them again
   without resending.
 - **`unknown`** — the script could not confirm the outcome (for example, the connection dropped

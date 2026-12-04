@@ -39,7 +39,6 @@ import functools
 import hashlib
 import html
 import http.client
-import itertools
 import json
 import math
 import os
@@ -56,7 +55,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -87,10 +86,11 @@ REPEATED_PATH_NEXT = (
     "tell apart: written as they are, those sections' records would share one key. Key every type keyed on its "
     "section on a value its records state as well, such as the thing's name, marked required (check the change "
     "with `xmemcli schema dry-run` first), then rerun with --repeated-paths-keyed, which the run remembers for "
-    "each instance it names while that instance's keys stay as they were then (a change to them, or a schema that "
-    "cannot be read, holds these chunks again until it is passed again). A chunk marked shared_source comes from a "
-    "page whose Source: line xmemory reads as another page's (prepare lists them under shared_sources): if the two "
-    "are one page, leave all but one out with --exclude and prepare again; otherwise the same keys allow for it"
+    "each instance it names, for the keys write read then (while a later write reads other keys, or cannot read "
+    "the schema, these chunks are held again; pass it again once the new keys allow for repeated paths too). A "
+    "chunk marked shared_source comes from a page whose Source: line xmemory may read as another page's (prepare "
+    "lists them under shared_sources): if the two are one page, leave all but one out with --exclude =URL, its "
+    "exact URL, and prepare again; otherwise the same keys allow for it"
 )
 # Pause before asking again for a finished write's report, times the attempt.
 REPORT_RETRY_SECONDS = 5
@@ -774,8 +774,10 @@ def first_heading(text: str) -> str:
 
 
 def matches(page: dict[str, Any], needles: list[str]) -> bool:
+    """Whether a filter names the page: a text its URL, group or title holds, case aside, or `=URL`, the page at exactly
+    that URL alone, so one of two pages whose URLs differ only in case can be named."""
     haystack = " ".join((page.get("url", ""), page.get("group", ""), page.get("title", ""))).lower()
-    return any(n.lower() in haystack for n in needles)
+    return any(n[1:] == page.get("url", "") if n.startswith("=") else n.lower() in haystack for n in needles)
 
 
 def apply_scope(pages: list[dict[str, Any]], include: list[str], exclude: list[str]) -> None:
@@ -926,6 +928,15 @@ def code_kind(token: Any) -> str:
     return "code" if token.type == "html_block" and PRE_BLOCK.match(token.content) else ""
 
 
+def inner_tokens(tokens: list[Any], index: int) -> Iterator[Any]:
+    """The tokens inside the top-level block opened at ``index``, walked by position so a page of many blocks is read
+    in one pass."""
+    position = index + 1
+    while position < len(tokens) and tokens[position].level > 0:
+        yield tokens[position]
+        position += 1
+
+
 def parse_blocks(markdown: str) -> list[Block]:
     """Split Markdown into its top-level blocks as CommonMark reads them: headings (ATX and Setext), code (fenced,
     indented or `<pre>`), tables and text, a list or a quote noting the code blocks inside it. Each block is its
@@ -962,7 +973,7 @@ def parse_blocks(markdown: str) -> list[Block]:
             blocks.append(Block("heading", "\n".join(source), int(token.tag[1:]), clean_heading(inline),
                                 source_heading(inline)))
         else:
-            inner = itertools.takewhile(lambda t: t.level > 0, tokens[i + 1 :])
+            inner = inner_tokens(tokens, i)
             code = tuple(
                 (t.map[0] - start, min(t.map[1], start + len(source)) - start, code_kind(t))
                 for t in inner if code_kind(t) and t.map is not None
@@ -1090,9 +1101,9 @@ def expand_oversize(blocks: list[Block], max_chars: int) -> list[Block]:
                 out.append(block)
                 continue
             lines = block.text.split("\n")
-            opener, closer = lines[0], lines[-1] if len(lines) > 1 else lines[0]
+            opener, closer, code_lines = fence_parts(lines)
             inner: list[str] = []
-            for code_line in lines[1:-1] if len(lines) > 2 else []:
+            for code_line in code_lines:
                 inner.extend(slices(code_line, hard_max // 2) if len(code_line) > hard_max // 2 else [code_line])
             piece = []
             for code_line in inner:
@@ -1110,6 +1121,20 @@ def expand_oversize(blocks: list[Block], max_chars: int) -> list[Block]:
         else:
             out.append(block)
     return out
+
+
+def fence_parts(lines: list[str]) -> tuple[str, str, list[str]]:
+    """A fenced code block's opening line, closing line and code lines. A fence the page never closes, which runs to the
+    end of its list item or quote, has no closing line of its own: its pieces close with the opening fence's marks,
+    after the same prefix, so no line of its code is taken for the closing one."""
+    opener = lines[0]
+    fence = re.match(r"^([\s>]*)(`{3,}|~{3,})", opener)
+    if fence is None:
+        return opener, lines[-1] if len(lines) > 1 else opener, lines[1:-1]
+    marks = fence.group(2)
+    closing = r"[\s>]*" + re.escape(marks[0]) + "{" + str(len(marks)) + r",}\s*"
+    closes = len(lines) > 1 and re.fullmatch(closing, lines[-1])
+    return (opener, lines[-1], lines[1:-1]) if closes else (opener, fence.group(1) + marks, lines[1:])
 
 
 def around_code(block: Block) -> list[Block]:
@@ -1353,10 +1378,12 @@ def match_key(text: str) -> str:
 
 
 def source_key(source: str) -> str:
-    """A page's `Source:` line as xmemory's key matching may read it: each letter and digit folded as `match_key` folds
-    it, every other character kept, so two sources that differ only in case or accents (`/API`, `/api`) read alike
-    while `/v1.10` and `/v11.0` stay apart."""
-    return "".join(_match_letters(c) if unicodedata.category(c)[0] in "LMN" else c for c in source.strip())
+    """A page's `Source:` line folded at least as loosely as xmemory's key matching reads it,
+    `lower(trim(unaccent(value)))`: by `match_key`, so case, accents, spaces and punctuation count for nothing, the
+    dashes, curly quotes and other signs unaccent rewrites included (`/rate–limits` and `/rate-limits`,
+    `/what’s-new` and `/what's-new`). Sources that differ in punctuation alone (`/v1.10`, `/v11.0`) read alike too,
+    which holds a few pages xmemory would tell apart: the safe side."""
+    return match_key(source)
 
 
 # The line the chunker writes above every heading, at the start of the text before the page's first heading, and at the
@@ -1460,6 +1487,20 @@ def assign_paths(blocks: list[Block]) -> list[str]:
             if counts[match_key(path_of(block))] > 1:
                 line += f"\n{REPEATED_PATH_NOTE}"
             block.text = f"{line}\n\n{block.text}" if block.text else line
+    # After the page's own text that reads like a path line, a heading's own included, the section's path line is
+    # written again when more of the section follows, so the nearest path line above that text is the section's own
+    # and a record there keeps its section once the chunk is sent. It is written after the paths were counted: being
+    # the section's own line again, it repeats nothing.
+    position = 0
+    while position < len(blocks) - 1:
+        block = blocks[position]
+        if quotes_a_path(block) and not blocks[position + 1].opens:
+            line = f"{SECTION_PATH}{path_of(block)}"
+            if counts[match_key(path_of(block))] > 1:
+                line += f"\n{REPEATED_PATH_NOTE}"
+            blocks.insert(position + 1, Block("text", line, path=block.path, generated=True))
+            position += 1
+        position += 1
     return list(repeated.values())
 
 
@@ -3082,19 +3123,27 @@ def build_parser() -> argparse.ArgumentParser:
     with_run(p)
     p.add_argument(
         "--include", action="append", default=None,
-        help="Keep pages whose URL, group or title contains TEXT (replaces the run's saved includes)",
+        help="Keep pages whose URL, group or title contains TEXT, case aside, or with =URL the page at exactly "
+             "that URL (replaces the run's saved includes)",
     )
     p.add_argument(
         "--exclude", action="append", default=None,
-        help="Drop pages whose URL, group or title contains TEXT (replaces the run's saved excludes)",
+        help="Drop pages whose URL, group or title contains TEXT, case aside, or with =URL the page at exactly "
+             "that URL (replaces the run's saved excludes)",
     )
     p.add_argument("--reset-scope", action="store_true", help="Forget the run's saved scope")
     p.set_defaults(func=cmd_discover)
 
     p = sub.add_parser("prepare", help="Fetch, normalise and chunk the pages in scope")
     with_run(p)
-    p.add_argument("--include", action="append", default=None, help="Replace the scope's include filters")
-    p.add_argument("--exclude", action="append", default=None, help="Replace the scope's exclude filters")
+    p.add_argument(
+        "--include", action="append", default=None,
+        help="Replace the scope's include filters (TEXT or =URL, as discover)",
+    )
+    p.add_argument(
+        "--exclude", action="append", default=None,
+        help="Replace the scope's exclude filters (TEXT or =URL, as discover)",
+    )
     p.add_argument("--max-chars", type=int, default=None, help=f"Chunk size ceiling in characters (default {MAX_CHARS_DEFAULT})")
     p.add_argument("--refresh", action="store_true", help="Fetch web pages again instead of using the run's copies")
     p.add_argument("--fetch-concurrency", type=int, default=FETCH_CONCURRENCY)
@@ -3128,8 +3177,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--repeated-paths-keyed", action="store_true",
         help="Send chunks with a heading path their page repeats: every type keyed on its section is keyed on a "
-             "value its records state as well, in each --instance named. Remembered for those instances while "
-             "their keys stay as they were",
+             "value its records state as well, in each --instance named. Remembered for those instances, for the "
+             "keys write reads now: while a later write reads other keys or none, those chunks are held again",
     )
     p.add_argument(
         "--mark-stored", action="store_true",
