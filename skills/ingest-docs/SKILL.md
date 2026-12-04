@@ -59,7 +59,7 @@ unless it is already there: a local ignore that is never committed, so nothing a
 | `discover SOURCE... --run DIR` | Lists the pages a source offers, grouped; sends nothing to xmemory |
 | `prepare --run DIR` | Fetches the pages in scope, converts them to Markdown, splits them into chunks, writes `manifest.jsonl` |
 | `sample --run DIR --questions FILE` | Picks the chunks that best match each question |
-| `write --run DIR --instance ID... (--chunks IDS \| --all) [--sync]` | Writes chunks to every listed instance through xmemcli; `--sync` waits for each write and reports what it stored (the pilot, and any rewrite you want to inspect); `--force`, `--resend-unknown`, `--resend-refused` and `--mark-stored` are explained where they are used |
+| `write --run DIR --instance ID... (--chunks IDS \| --all) [--sync]` | Writes chunks to every listed instance through xmemcli; `--sync` waits for each write and reports what it stored (the pilot, and any rewrite you want to inspect); `--force`, `--resend-unknown`, `--resend-refused`, `--repeated-paths-keyed` and `--mark-stored` are explained where they are used |
 | `status --run DIR` | What has been written, per instance |
 | `ask --run DIR --instance ID... --questions FILE` | Runs the questions through `xmemcli read` |
 
@@ -524,6 +524,12 @@ the Console shows what the run used.
   - **a record would clear a required field** (`would_clear`) → fix the description so extraction
     gives that field a value, or leaves it out to keep the stored one, then `--resend-refused`, so
     the record's other values are stored with it.
+- **`held_repeated_path`** — a chunk holds a heading path its page uses for more than one section,
+  and the run has not been told the keys allow for that: it was not sent. The report lists up to
+  20 under `held_repeated_path`, with `held_repeated_path_count` and what to do in
+  `held_repeated_path_next`. Key every type keyed on its section on a value its records state as
+  well ([Keys](#keys-settle-them-in-the-pilot); check the change with `xmemcli schema dry-run`),
+  then write again with `--repeated-paths-keyed`, which the run remembers. `status` counts them.
 - **`pending`** — still processing when the wait ran out; the same command checks them again
   without resending.
 - **`unknown`** — the script could not confirm the outcome (for example, the connection dropped

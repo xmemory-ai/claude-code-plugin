@@ -1306,10 +1306,10 @@ def qualify_headings(blocks: list[Block], title: str) -> list[str]:
             block.chain = tuple(name for _, name in stack)
             continue
         if block.title_of_page:
-            # The page title's own line: keyed on the title, under no heading, and no heading's parent.
+            # The page's first H1: keyed on its own text, under no heading, and no heading's parent.
             stack.clear()
-            block.source, block.chain = title, ()
-            headings.append((block, title))
+            block.source, block.chain = block.source or block.title, ()
+            headings.append((block, block.source))
             continue
         while stack and stack[-1][0] >= block.level:
             stack.pop()
@@ -1318,10 +1318,11 @@ def qualify_headings(blocks: list[Block], title: str) -> list[str]:
         block.source, block.chain = own, tuple(parents)
         headings.append((block, " > ".join([*parents, own])))
         stack.append((block.level, own))
-    # Text before the first heading sits under the page title; with the title's own line it is one section,
+    # Text before the first heading sits under the page title; with a first H1 of the same text it is one section,
     # counted once.
     intro = bool(blocks) and blocks[0].kind != "heading" and bool(title)
-    counted_intro = intro and not any(b.title_of_page for b in blocks)
+    counted_intro = intro and not any(b.title_of_page and folded_heading(b.source) == folded_heading(title)
+                                      for b in blocks)
     counts: dict[str, int] = {}
     for key in [folded_heading(path) for _, path in headings] + ([folded_heading(title)] if counted_intro else []):
         counts[key] = counts.get(key, 0) + 1
@@ -1345,17 +1346,21 @@ def chunk_page(
     (`qualify_headings`) are added to ``repeated`` when one is given."""
     text, front_title = normalise(markdown)
     blocks = parse_blocks(text)
-    # The page's first H1 is its title, in its own text, wherever it stands, and no heading below it takes it into its
-    # path: a later H1, or a heading put above it, leaves every other section's key as it was. It is dropped when it
-    # opens the page; else its line stays, keyed on the title, so the text under it keeps the title as its key.
+    # The page's first H1 heads its own section, in its own text, wherever it stands, and no heading below it takes it
+    # into its path: a later H1, or a heading put above it, leaves every other section's key as it was. A page with one
+    # H1 that opens it is titled by it and the line is dropped, as before; otherwise the line stays, keyed on its own
+    # text, so the text under it keeps that key, and a page with several H1s keeps its own title on the Page line.
     title = ""
     h1s = [i for i, b in enumerate(blocks) if b.kind == "heading" and b.level == 1]
     if h1s:
-        title = blocks[h1s[0]].source or blocks[h1s[0]].title
-        if h1s[0] == 0:
+        first = blocks[h1s[0]]
+        title = first.source or first.title
+        if len(h1s) > 1:
+            title = title_hint or front_title or title
+        if h1s[0] == 0 and len(h1s) == 1:
             del blocks[0]
         else:
-            blocks[h1s[0]].title_of_page = True
+            first.title_of_page = True
     title = title or title_hint or front_title
     if not blocks:
         return title, []
@@ -2676,13 +2681,20 @@ def estimate(run: Run, manifest: list[dict[str, Any]], pilot: list[dict[str, Any
 def cmd_status(args: argparse.Namespace) -> int:
     run = Run(args.run)
     manifest = run.load_manifest()
+    keyed = bool(run.load_config().get("repeated_paths_keyed"))
     latest = state_by_instance(run)
     report = {}
     for instance, rows in latest.items():
-        states = dict.fromkeys(("completed", "failed", "refused", "pending", "unknown", "outdated", "not_written"), 0)
+        states = dict.fromkeys(
+            ("completed", "failed", "refused", "pending", "unknown", "outdated", "not_written", "held_repeated_path"), 0
+        )
         for chunk in manifest:
             row = rows.get(chunk["id"])
-            if row is None:
+            # A chunk `write` holds for a repeated heading path, its current text not written yet.
+            held = chunk.get("repeated") and not keyed and not (row and row["hash"] == chunk["hash"])
+            if held and not (row and chunk["hash"] in row.get("refusals", {})):
+                states["held_repeated_path"] += 1
+            elif row is None:
                 states["not_written"] += 1
             elif chunk["hash"] in row.get("refusals", {}) and not (
                 row["hash"] == chunk["hash"] and row["status"] == "completed"
