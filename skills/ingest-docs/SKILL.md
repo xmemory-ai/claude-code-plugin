@@ -294,9 +294,9 @@ A primary key is a **unique constraint**: two mentions with the same key values 
   xmemory may match as one key (`Łódź` and `Lodz`; paths are compared with case, accents,
   spacing and punctuation aside, more loosely than xmemory compares keys). Each such section's
   path line is followed by the line `(This heading path appears more than once on this page.)`
-  in the chunk, and `prepare` reports those pages. A page whose own text has a line that reads
-  like a path line (`Section path: …` in an example, say) is treated the same way: the path it
-  names counts as repeated, and the chunk holding that line is held too. The path cannot tell
+  in the chunk, and `prepare` reports those pages. A page whose own text reads like a path line
+  (`Section path: …` in an example, a list, a table or a heading, under any markup) is treated
+  the same way: the path it names counts as repeated, and the chunk holding that text is held too. The path cannot tell
   such sections apart, and neither can their order on the page, which changes when the page
   does. Where the corpus repeats a path, key any type keyed on its section on a value its
   records state as well, such as the thing's name (`[source_url, section, name]`), marked
