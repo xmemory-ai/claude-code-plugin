@@ -87,13 +87,17 @@ REPEATED_PATH_NEXT = (
     "section on a value its records state as well, such as the thing's name, marked required (check the change "
     "with `xmemcli schema dry-run` first), then rerun with --repeated-paths-keyed, which the run remembers for "
     "each instance it names, for the keys write read then (while a later write reads other keys, or cannot read "
-    "the schema, these chunks are held again; pass it again once the new keys allow for repeated paths too). A "
-    "chunk marked shared_source comes from a page whose Source: line xmemory may read as another page's (prepare "
-    "lists them under shared_sources): if the two are one page, leave all but one out with --exclude =URL, its "
-    "exact URL, repeating the run's earlier excludes with it since a new --exclude replaces them, and prepare "
-    "again; otherwise every type keyed on the source, a page record keyed on its URL included, needs a value its "
-    "records state as well, or such records left out by the description, before --repeated-paths-keyed releases "
-    "both pages"
+    "the schema, these chunks are held again; pass it again once the new keys allow for repeated paths too)"
+)
+# What to do about a chunk held for a source it shares with another page; the report carries it when there is one.
+SHARED_SOURCE_NEXT = (
+    "these chunks come from pages whose Source: lines xmemory may read as one (prepare lists them under "
+    "shared_sources). If two are one page, leave all but one out with --exclude =URL, its exact URL, repeating the "
+    "run's earlier excludes with it since a new --exclude replaces them, and prepare again. Otherwise key every type "
+    "keyed on the source, a page record keyed on its URL included, on a value its records state as well, or make "
+    "the description leave such records out, then rerun with --shared-sources-keyed, which the run remembers for "
+    "the collisions prepare lists then and the keys write reads then: a page that joins a collision later, other "
+    "keys or a schema that cannot be read hold these chunks again"
 )
 # Pause before asking again for a finished write's report, times the attempt.
 REPORT_RETRY_SECONDS = 5
@@ -884,6 +888,9 @@ class Block:
     # The code blocks a list or a quote holds: each one's first line, the line after its last, and its kind (fence or
     # code), counted in the block's own lines, so cutting the block never cuts them below the hard limit.
     code: tuple[tuple[int, int, str], ...] = ()
+    # The tables a list or a quote holds, by their first line and the line after their last, in the block's own lines:
+    # a cut after a path line never falls inside one (`cut_at_quoted_lines`).
+    tables: tuple[tuple[int, int], ...] = ()
 
     @property
     def opens(self) -> bool:
@@ -975,12 +982,17 @@ def parse_blocks(markdown: str) -> list[Block]:
             blocks.append(Block("heading", "\n".join(source), int(token.tag[1:]), clean_heading(inline),
                                 source_heading(inline)))
         else:
-            inner = inner_tokens(tokens, i)
+            inner = list(inner_tokens(tokens, i))
             code = tuple(
                 (t.map[0] - start, min(t.map[1], start + len(source)) - start, code_kind(t))
                 for t in inner if code_kind(t) and t.map is not None
             )
-            blocks.append(Block(kind, "\n".join(source), code=code if kind == "text" else ()))
+            tables = tuple(
+                (t.map[0] - start, min(t.map[1], start + len(source)) - start)
+                for t in inner if t.type == "table_open" and t.map is not None
+            )
+            nested = kind == "text"
+            blocks.append(Block(kind, "\n".join(source), code=code if nested else (), tables=tables if nested else ()))
     text_lines(taken, len(lines))
     return blocks
 
@@ -1464,7 +1476,9 @@ def cut_at_quoted_lines(block: Block) -> list[Block]:
     if not quoted_paths(block.text):
         return [block]
     lines = block.text.split("\n")
-    in_code = {n for start, end, _ in block.code for n in range(start, end)}
+    # Code and the tables a list or a quote holds are cut as a whole: never inside, only after one that holds a label.
+    units = [(start, end) for start, end, _ in block.code] + list(block.tables)
+    in_code = {n for start, end in units for n in range(start, end)}
     # A table's header row and delimiter row, as the parser opened the table on them.
     header = lines[:2] if block.kind == "table" else []
 
@@ -1485,8 +1499,8 @@ def cut_at_quoted_lines(block: Block) -> list[Block]:
         segments.append((n, rest))
     # The last segment with text: a cut needs text after it, not only blank or quote-marker lines.
     last = max((k for k, (_, text) in enumerate(segments) if has_text(text)), default=-1)
-    # The last line of each code block that holds what reads like a path line: the cut comes after the code.
-    code_quoting = {end - 1 for start, end, _ in block.code if quoted_paths("\n".join(lines[start:end]))}
+    # The last line of each code block or nested table that holds what reads like a path line: the cut comes after it.
+    code_quoting = {end - 1 for start, end in units if quoted_paths("\n".join(lines[start:end]))}
     cuts: list[int] = []
     for k, (n, text) in enumerate(segments[: max(last, 0)]):
         prior = segments[k - 1][1] if k else ""
@@ -1506,7 +1520,8 @@ def cut_at_quoted_lines(block: Block) -> list[Block]:
         first = part[0][0]
         text = "\n".join([*(header if begin else []), *(t for _, t in part)])
         code = tuple((s - first, e - first, k) for s, e, k in block.code if first <= s and e - first <= len(part))
-        pieces.append(replace(block, text=text, code=code))
+        tables = tuple((s - first, e - first) for s, e in block.tables if first <= s and e - first <= len(part))
+        pieces.append(replace(block, text=text, code=code, tables=tables))
     return pieces
 
 
@@ -1770,14 +1785,15 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
                 "repeated": repeated_path,
             })
     # Two pages whose `Source:` lines xmemory reads as one give a key on `[source_url, section]` the same value for two
-    # sections of one path: every chunk of such pages is held as a repeated path is, and the report names them.
+    # sections of one path: every chunk of such pages is held until the run is told that collision is keyed apart
+    # (--shared-sources-keyed), each by its collision, the pages' URLs, so a page joining it later is held again.
     by_source: dict[str, dict[str, str]] = {}
     for row in manifest:
         by_source.setdefault(source_key(row["url"]), {})[row["page"]] = row["url"]
     shared = {key: list(pages.values()) for key, pages in by_source.items() if len(pages) > 1}
     for row in manifest:
         if source_key(row["url"]) in shared:
-            row.update(repeated=True, shared_source=True)
+            row.update(shared_source=True, source_group=short_hash("\n".join(sorted(shared[source_key(row["url"])]))))
     for stale in run.chunk_dir.glob("*.md"):
         if stale.stem not in used_ids:
             stale.unlink()
@@ -2056,8 +2072,9 @@ class Task:
     instance: str
     resume_write_id: str | None = None
     rejection: dict[str, Any] | None = None  # the server's, once it refused the write
-    # A write followed by its id whose chunk is held for a repeated path: no fresh copy of it is sent.
-    fresh_held: bool = False
+    # A write followed by its id whose chunk is held, the hold's report bucket (held_repeated_path or
+    # held_shared_source): no fresh copy of it is sent.
+    fresh_held: str = ""
 
 
 @dataclass
@@ -2068,6 +2085,9 @@ class Outcome:
     error: str = ""
     pilot: dict[str, Any] | None = None
     rejection: dict[str, Any] | None = None
+    # A followed write's fresh copy that was not sent, by the hold that kept it (`Task.fresh_held`), beside the
+    # followed write's own outcome.
+    held_fresh: str = ""
 
 
 class Writer:
@@ -2232,37 +2252,39 @@ class Writer:
                 self.log(task, "pending" if state == "pending" else "queued", write_id, error)
                 return Outcome(task, state, write_id, error)
             # Under --force the earlier copy is only waited for, so two never run at once; the
-            # chunk is then sent again below, and the report is the new write's.
+            # chunk is then sent again below, and the report is the new write's. A fresh copy of a chunk held for a
+            # repeated path or a shared source (`Task.fresh_held`) is not sent: the report is the followed write's, with
+            # the copy held beside it.
+            held = task.fresh_held
             if state == "completed":
                 self.log(task, "completed", write_id)
-                if not self.force:
+                if not self.force or held:
                     pilot = self.report(task, functools.partial(self.completed_write, task, write_id)) if self.sync else None
-                    return Outcome(task, "completed", write_id, pilot=pilot)
+                    return Outcome(task, "completed", write_id, pilot=pilot, held_fresh=held if self.force else "")
             elif state == "refused":
                 # Nothing of it was stored, and it is held: sent again only under --force or
                 # --resend-refused, once what the rejection names is fixed.
                 self.log(task, "refused", write_id, error, task.rejection)
-                if not self.force:
-                    return Outcome(task, "refused", write_id, error, rejection=task.rejection)
+                if not self.force or held:
+                    return Outcome(task, "refused", write_id, error, rejection=task.rejection,
+                                   held_fresh=held if self.force else "")
             elif state == "not_found":
-                if not self.force:
+                if not self.force or held:
                     # A write's status can be looked up for a limited time, so one sent long ago
                     # whose status is gone has most likely landed. Sending it again would be a
                     # second copy; --force sends it anyway.
                     error = ("this write is too old to look up; it most likely landed "
                              "(check whether it is stored, then --mark-stored or --resend-unknown)")
                     self.log(task, "unknown", write_id, error)
-                    return Outcome(task, "unknown", write_id, error)
+                    return Outcome(task, "unknown", write_id, error, held_fresh=held if self.force else "")
             else:
                 self.log(task, "failed", write_id, error)
-            # A fresh copy of a chunk whose page repeats a heading path is sent only while the instance's keys allow
-            # for that, after following a write under --force or a failure too.
-            if task.fresh_held:
-                return Outcome(task, "held_repeated_path")
+                if held:
+                    return Outcome(task, "failed", write_id, error, held_fresh=held)
         # The text sent is what the log records, so a chunk rewritten mid-run is not mistaken for sent.
         try:
             text = (self.run.root / task.chunk["file"]).read_text(encoding="utf-8")
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             # Nothing was sent: an attempt of its own, so what an earlier one wrote or was refused still stands.
             error = f"could not read the chunk: {exc}"
             self.log(task, "failed", error=error, preflight=True)
@@ -2562,11 +2584,14 @@ def summarise_changes(changes: Any, primary_keys: dict[str, list[str]]) -> dict[
 
 # The outcomes after which a write may be stored, or is: the newest attempt with one of them is what the instance holds.
 MAY_HOLD = ("completed", "queued", "pending", "sending", "unknown")
-# The rows of the instance log (`Run.instance_log`): a `write` that named the instance, and a `write
-# --repeated-paths-keyed` that told the run the instance's keys allow for repeated heading paths. Each carries the
-# instance's key definitions as that write read them (`keys`, null when the schema could not be read), if it read them.
+# The rows of the instance log (`Run.instance_log`): a `write` that named the instance, a `write
+# --repeated-paths-keyed` that told the run the instance's keys allow for repeated heading paths, and a `write
+# --shared-sources-keyed` that told it they keep apart the pages of each shared source then listed (`groups`). Each
+# carries the instance's key definitions as that write read them (`keys`, null when the schema could not be read), if it
+# read them.
 NAMED = "named"
 REPEATS_KEYED = "repeated_paths_keyed"
+SHARED_KEYED = "shared_sources_keyed"
 
 
 def keys_text(keys: dict[str, list[str]] | None) -> str | None:
@@ -2612,6 +2637,7 @@ class WriteLog:
         # told under definitions changed since, or unread, the run counts that for nothing.
         keys: dict[str, str | None] = {}
         told: dict[str, set[str | None]] = {}
+        shared: list[tuple[str, str | None, list[str]]] = []
         # An instance id is read in one spelling, so rows a run logged under another are the same instance's.
         for row in read_jsonl(run.instance_log):
             instance = row["instance"].lower()
@@ -2620,10 +2646,17 @@ class WriteLog:
                 keys[instance] = keys_text(row["keys"])
             if row["status"] == REPEATS_KEYED:
                 told.setdefault(instance, set()).add(keys_text(row.get("keys")))
+            if row["status"] == SHARED_KEYED:
+                shared.append((instance, keys_text(row.get("keys")), list(row.get("groups") or [])))
         self.repeats_keyed = {
             instance for instance, under in told.items()
             if keys.get(instance) is not None and keys.get(instance) in under
         }
+        # The shared sources each instance was told its keys keep apart, by collision, under the keys it reads now.
+        self.shared_keyed: dict[str, set[str]] = {}
+        for instance, under, groups in shared:
+            if under is not None and keys.get(instance) == under:
+                self.shared_keyed.setdefault(instance, set()).update(groups)
         for row in read_jsonl(run.state):
             self.add({**row, "instance": row["instance"].lower()})
 
@@ -2680,14 +2713,15 @@ class WriteLog:
 
 def next_step(
     state: ChunkState, repeated: bool, repeats_keyed: bool, *, force: bool = False, resend_refused: bool = False,
-    resend_unknown: bool = False,
+    resend_unknown: bool = False, shared_held: bool = False,
 ) -> str:
     """What `write` does with a chunk for one instance, and what `status` counts it as (asked with no flags):
 
     `follow` its write in flight by its id, even under --force, since a second copy beside it would land with its id
     lost; `skip` it, already written; hold it, `hold_refused` until --resend-refused or --force, `hold_unknown` until a
     check (--mark-stored, --resend-unknown or --force), `hold_repeated` while its page repeats a heading path and the
-    instance's keys are not said to allow for that; or `send` it.
+    instance's keys are not said to allow for that, `hold_shared` while its page shares its source with another and the
+    instance's keys are not said to keep that collision apart (`shared_held`); or `send` it.
     """
     if state.name == "pending":
         return "follow"
@@ -2699,7 +2733,15 @@ def next_step(
         return "hold_unknown"
     if repeated and not repeats_keyed:
         return "hold_repeated"
+    if shared_held:
+        return "hold_shared"
     return "send"
+
+
+def shared_held(chunk: dict[str, Any], instance: str, log: WriteLog) -> bool:
+    """Whether a chunk of a page that shares its source with another is held for `instance`: until the run is told,
+    under the keys it reads now, that they keep this collision, these very pages, apart."""
+    return bool(chunk.get("shared_source")) and chunk.get("source_group") not in log.shared_keyed.get(instance, set())
 
 
 def append_log(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -2815,24 +2857,36 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
     # here that its keys allow for repeated heading paths, since each instance has a schema of its own. Being told so
     # holds only for the keys it was told under: they are read and logged for each instance told so, now or before,
     # so keys changed since, or that cannot be read, release no chunk.
-    told = {row["instance"].lower() for row in read_jsonl(run.instance_log) if row["status"] == REPEATS_KEYED}
-    keys = {i: writer.key_definitions(i) for i in instances if args.repeated_paths_keyed or i in told}
+    acks = (REPEATS_KEYED, SHARED_KEYED)
+    told = {row["instance"].lower() for row in read_jsonl(run.instance_log) if row["status"] in acks}
+    keys = {
+        i: writer.key_definitions(i)
+        for i in instances
+        if args.repeated_paths_keyed or args.shared_sources_keyed or i in told
+    }
     named = [{"at": now_iso(), "instance": i, "status": NAMED, **({"keys": keys[i]} if i in keys else {})}
              for i in instances]
     if args.repeated_paths_keyed:
         named += [{"at": now_iso(), "instance": i, "status": REPEATS_KEYED, "keys": keys[i]} for i in instances]
+    if args.shared_sources_keyed:
+        # The collisions the operator reviewed: those the manifest lists now. A page joining one later changes it.
+        groups = sorted({str(row["source_group"]) for row in manifest if row.get("source_group")})
+        named += [{"at": now_iso(), "instance": i, "status": SHARED_KEYED, "keys": keys[i], "groups": groups}
+                  for i in instances]
     append_log(run.instance_log, named)
     log = WriteLog(run)
     tasks: list[Task] = []
     buckets = ("completed", "already_written", "failed", "refused", "pending", "unknown", "not_attempted",
-               "held_repeated_path")
+               "held_repeated_path", "held_shared_source")
     counts = {i: dict.fromkeys(buckets, 0) for i in instances}
     held: list[dict[str, Any]] = []  # unknown from earlier runs: listed, so each can be checked
     held_refused: list[dict[str, Any]] = []  # refused in an earlier run: never sent again as it is
     # A chunk with a heading path its page repeats is sent to an instance only once the run is told that instance keys
     # every section-keyed type on a value its records state as well (--repeated-paths-keyed): a refresh that brings a
-    # repeat to a corpus whose keys were settled without one stops here rather than merging two sections' records.
+    # repeat to a corpus whose keys were settled without one stops here rather than merging two sections' records. A
+    # chunk of a page sharing its source with another waits likewise for --shared-sources-keyed, for that collision.
     held_repeated: list[dict[str, Any]] = []
+    held_shared: list[dict[str, Any]] = []
     for chunk in chunks:
         for instance in instances:
             state = log.state(instance, chunk["id"], chunk["hash"])
@@ -2840,6 +2894,7 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
             step = next_step(
                 state, bool(chunk.get("repeated")), instance in log.repeats_keyed, force=args.force,
                 resend_refused=args.resend_refused, resend_unknown=args.resend_unknown,
+                shared_held=shared_held(chunk, instance, log),
             )
             if step == "skip":
                 counts[instance]["already_written"] += 1
@@ -2850,14 +2905,17 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
                 counts[instance]["unknown"] += 1
                 reason = row.get("error") or f"{MAY_HAVE_LANDED}: the run stopped while this write was being sent"
                 held.append({"chunk": chunk["id"], "instance": instance, "error": reason})
-            elif step == "hold_repeated":
-                counts[instance]["held_repeated_path"] += 1
-                held_repeated.append({"chunk": chunk["id"], "instance": instance, "page": chunk["url"],
-                                      "section": chunk["section"],
-                                      **({"shared_source": True} if chunk.get("shared_source") else {})})
+            elif step in ("hold_repeated", "hold_shared"):
+                bucket = "held_repeated_path" if step == "hold_repeated" else "held_shared_source"
+                counts[instance][bucket] += 1
+                (held_repeated if step == "hold_repeated" else held_shared).append(held_entry(chunk, instance))
             else:
                 resume = state.attempt.write_id if step == "follow" and state.attempt is not None else None
-                fresh_held = bool(chunk.get("repeated")) and instance not in log.repeats_keyed
+                fresh_held = (
+                    "held_repeated_path" if chunk.get("repeated") and instance not in log.repeats_keyed
+                    else "held_shared_source" if shared_held(chunk, instance, log)
+                    else ""
+                )
                 tasks.append(Task(chunk, instance, resume, fresh_held=fresh_held))
     total = len(tasks)
     progress(f"[write] {total} writes to send ({'pilot' if args.sync else 'bulk'}, {args.concurrency} at a time)")
@@ -2906,14 +2964,14 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
         counts[task.instance]["not_attempted"] += 1
     for outcome in outcomes:
         bucket = counts[outcome.task.instance]
-        reported = ("completed", "failed", "refused", "pending", "unknown", "held_repeated_path")
+        reported = ("completed", "failed", "refused", "pending", "unknown")
         key = outcome.status if outcome.status in reported else "not_attempted"
         bucket[key] += 1
-        if outcome.status == "held_repeated_path":
-            chunk = outcome.task.chunk
-            held_repeated.append({"chunk": chunk["id"], "instance": outcome.task.instance, "page": chunk["url"],
-                                  "section": chunk["section"],
-                                  **({"shared_source": True} if chunk.get("shared_source") else {})})
+        # A followed write's fresh copy a hold kept back is reported beside that write's own outcome.
+        if outcome.held_fresh:
+            bucket[outcome.held_fresh] += 1
+            entry = held_entry(outcome.task.chunk, outcome.task.instance)
+            (held_repeated if outcome.held_fresh == "held_repeated_path" else held_shared).append(entry)
         if outcome.status == "refused":
             row = {"error": outcome.error, "rejection": outcome.rejection}
             refused.append(refused_entry(outcome.task.chunk["id"], outcome.task.instance, row))
@@ -2941,6 +2999,9 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
         "held_repeated_path": held_repeated[:20],
         "held_repeated_path_count": len(held_repeated),
         **({"held_repeated_path_next": REPEATED_PATH_NEXT} if held_repeated else {}),
+        "held_shared_source": held_shared[:20],
+        "held_shared_source_count": len(held_shared),
+        **({"held_shared_source_next": SHARED_SOURCE_NEXT} if held_shared else {}),
         "seconds": int(time.monotonic() - started),
         "log": str(run.state),
     }
@@ -2953,7 +3014,12 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
         return 130
     if writer.stop_reason:
         return 3
-    return 1 if failures or unknown or refused or held_refused or held_repeated else 0
+    return 1 if failures or unknown or refused or held_refused or held_repeated or held_shared else 0
+
+
+def held_entry(chunk: dict[str, Any], instance: str) -> dict[str, Any]:
+    """A held chunk as the report lists it."""
+    return {"chunk": chunk["id"], "instance": instance, "page": chunk["url"], "section": chunk["section"]}
 
 
 class RunLock:
@@ -3076,15 +3142,20 @@ def cmd_status(args: argparse.Namespace) -> int:
     # What a plain `write` would do with each chunk (`next_step`), counted: a held chunk under its reason, one it would
     # send under where it stands (`outdated`: an earlier text of it was written).
     counted = {"skip": "completed", "follow": "pending", "hold_refused": "refused", "hold_unknown": "unknown",
-               "hold_repeated": "held_repeated_path"}
+               "hold_repeated": "held_repeated_path", "hold_shared": "held_shared_source"}
     report = {}
     for instance in log.instances:
         states = dict.fromkeys(
-            ("completed", "failed", "refused", "pending", "unknown", "outdated", "not_written", "held_repeated_path"), 0
+            ("completed", "failed", "refused", "pending", "unknown", "outdated", "not_written", "held_repeated_path",
+             "held_shared_source"),
+            0,
         )
         for chunk in manifest:
             state = log.state(instance, chunk["id"], chunk["hash"])
-            step = next_step(state, bool(chunk.get("repeated")), instance in log.repeats_keyed)
+            step = next_step(
+                state, bool(chunk.get("repeated")), instance in log.repeats_keyed,
+                shared_held=shared_held(chunk, instance, log),
+            )
             states[counted.get(step, state.name)] += 1
         report[instance] = states
     emit({"run": str(run.root), "chunks": len(manifest), "instances": report})
@@ -3276,6 +3347,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Send chunks with a heading path their page repeats: every type keyed on its section is keyed on a "
              "value its records state as well, in each --instance named. Remembered for those instances, for the "
              "keys write reads now: while a later write reads other keys or none, those chunks are held again",
+    )
+    p.add_argument(
+        "--shared-sources-keyed", action="store_true",
+        help="Send chunks of pages whose sources xmemory may read as one (prepare's shared_sources): every type keyed "
+             "on the source keeps them apart, in each --instance named. Remembered for the collisions listed now and "
+             "the keys write reads now: a page joining a collision later, or other keys, hold them again",
     )
     p.add_argument(
         "--mark-stored", action="store_true",
