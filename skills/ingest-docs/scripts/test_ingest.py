@@ -447,19 +447,40 @@ class ChunkingTests(unittest.TestCase):
         self.assertEqual(ingest.folded_heading("  Rate Limits "), ingest.folded_heading("rate limits"))
 
     def test_an_h1_added_below_or_a_heading_added_above_the_page_s_h1_leaves_every_key(self) -> None:
-        def key(markdown: str, marker: str) -> str:
-            title, chunks = ingest.chunk_page(markdown, "", 6000)
+        def key(markdown: str, marker: str, hint: str) -> str:
+            title, chunks = ingest.chunk_page(markdown, hint, 6000)
             text = ingest.render_chunk(title, chunks[0][0], "https://docs.example/guide", chunks[0][1])
             return section_of(text, marker, title)
 
         before = "# Guide\n\nIntro text.\n\n## Limits\n\nThe limit is 5.\n"
-        for after in (before + "\n# Appendix\n\nMore text.\n",
-                      "## Notice\n\nRead this.\n\n" + before,
-                      "Banner text.\n\n" + before):
-            for marker in ("Intro text.", "The limit is 5."):
-                self.assertEqual(key(before, marker), key(after, marker), (after, marker))
-        self.assertEqual(key(before + "\n# Appendix\n\n## Limits\n\nThe limit is 9.\n", "The limit is 9."),
+        for hint in ("", "Guide docs"):
+            for after in (before + "\n# Appendix\n\nMore text.\n",
+                          "## Notice\n\nRead this.\n\n" + before,
+                          "Banner text.\n\n" + before):
+                for marker in ("Intro text.", "The limit is 5."):
+                    self.assertEqual(key(before, marker, hint), key(after, marker, hint), (hint, after, marker))
+        self.assertEqual(key(before + "\n# Appendix\n\n## Limits\n\nThe limit is 9.\n", "The limit is 9.", ""),
                          "Appendix > Limits")
+
+    def test_a_page_with_several_h1s_keeps_its_own_title_on_the_page_line(self) -> None:
+        markdown = "# Install\n\nInstall text.\n\n## Limits\n\nfive\n\n# Configure\n\nConfigure text.\n"
+        for hint, front in (("Acme Cloud docs", ""), ("", "---\ntitle: Acme Cloud docs\n---\n")):
+            title, chunks = ingest.chunk_page(front + markdown, hint, 6000)
+            self.assertEqual(title, "Acme Cloud docs")
+            text = ingest.render_chunk(title, chunks[0][0], "https://docs.example/acme", chunks[0][1])
+            self.assertTrue(text.startswith("Page: Acme Cloud docs\n"), text[:80])
+            self.assertEqual([section_of(text, m, title) for m in ("Install text.", "five", "Configure text.")],
+                             ["Install", "Limits", "Configure"])
+        # One H1 that opens the page is still its title.
+        title, _ = ingest.chunk_page("# Install\n\nInstall text.\n", "Acme Cloud docs", 6000)
+        self.assertEqual(title, "Install")
+
+    def test_text_above_the_title_s_own_h1_is_one_section_with_it(self) -> None:
+        title, chunks = ingest.chunk_page("Banner text.\n\n# Guide\n\nIntro text.\n\n## Limits\n\nfive\n", "", 6000)
+        self.assertNotIn(ingest.REPEATED_PATH_NOTE, chunks[0][1])
+        # A later heading named like the title does repeat it: the text above, the title's line and that heading.
+        title, chunks = ingest.chunk_page("Banner text.\n\n# Guide\n\nIntro.\n\n## Guide\n\nfive\n", "", 6000)
+        self.assertEqual(chunks[0][1].count(ingest.REPEATED_PATH_NOTE), 3)
 
     def test_a_later_part_of_a_repeated_section_carries_the_note(self) -> None:
         filler = "Requests are counted per workspace and reset every minute. " * 40
@@ -936,6 +957,9 @@ class WriteLoopTests(unittest.TestCase):
         self.assertEqual(prepared["pages_repeating_a_heading_path"], 1)
         code, report = self.write("--all")
         self.assertEqual((code, report["instances"][INSTANCE]["held_repeated_path"]), (1, 1))
+        _, status = run_main(["status", "--run", self.run_dir])
+        self.assertEqual((status["instances"][INSTANCE]["held_repeated_path"], status["instances"][INSTANCE]["outdated"]),
+                         (1, 0))
         self.assertEqual(report["instances"][INSTANCE]["already_written"], 2)
         self.assertEqual(len(report["held_repeated_path"]), 1)
         self.assertIn("--repeated-paths-keyed", report["held_repeated_path_next"])
