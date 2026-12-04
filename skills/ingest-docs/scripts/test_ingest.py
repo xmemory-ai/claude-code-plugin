@@ -125,7 +125,8 @@ if command == "write-status":
                   "would_clear": [{"field": "city", "kind": "required"}],
                   "fix": "Give city a value, or leave it out to keep the stored one, and resend the whole write."}
         out({"write_id": write_id, "write_status": "failed", "error": {
-            "code": "VALIDATION_ERROR", "message": REFUSAL, "details": {"rejection": {**REJECTION, "records": [record]}}}},
+            "code": "VALIDATION_ERROR", "message": REFUSAL,
+            "details": {"rejection": {**REJECTION, "records": [record]}}}},
             3)
     if mode == "status_not_found":
         out({"write_id": write_id, "write_status": "not_found"})
@@ -315,7 +316,8 @@ class ChunkingTests(unittest.TestCase):
     def test_a_section_keeps_its_key_text_when_a_section_of_the_same_name_is_inserted_above(self) -> None:
         # A refresh after the page gained a third `Limits` must give every earlier section the key text it had.
         before = "# Guide\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n"
-        after = "# Guide\n\n## Limits\n\nThe limit is 7.\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n"
+        after = ("# Guide\n\n## Limits\n\nThe limit is 7.\n\n## Limits\n\nThe limit is 5.\n\n"
+                 "## Limits\n\nThe limit is 9.\n")
 
         def key(markdown: str, marker: str, size: int) -> str:
             title, chunks = ingest.chunk_page(markdown, "", size)
@@ -412,19 +414,76 @@ class ChunkingTests(unittest.TestCase):
         text = ingest.render_chunk(title, chunks[0][0], "https://docs.example/api", chunks[0][1])
         self.assertEqual(section_of(text, "The limit is 5", title), "`GET /projects/<project-id>`")
 
+    def test_a_heading_s_identifying_text_reaches_every_key_the_write_carries(self) -> None:
+        # Placeholders and inline code identify the thing: no part of a write that names a section drops them, neither
+        # the page title an only H1 gives nor the breadcrumb of a later part.
+        filler = "Requests are counted per workspace and reset every minute. " * 40
+        for heading in ("`GET /projects/<project-id>`", "GET /projects/{project_id}", "GET /projects/:project_id",
+                        "Run `make <target>` first", "[Reset](https://docs.example/reset) `PUT /keys/<key>`"):
+            title, chunks = ingest.chunk_page(f"# {heading}\n\nThe limit is 5 per second.\n", "", 6000)
+            text = ingest.render_chunk(title, chunks[0][0], "https://docs.example/p", chunks[0][1])
+            self.assertEqual(section_of(text, "The limit is 5", title), heading)
+            self.assertTrue(text.startswith(f"Page: {heading}\n"), text[:120])
+            markdown = f"# Guide\n\n## {heading}\n\n{filler}\n\n{filler}\n\nThe limit is 9 per second.\n"
+            title, chunks = ingest.chunk_page(markdown, "", 1500)
+            texts = [ingest.render_chunk(title, label, "https://docs.example/g", body) for label, body in chunks]
+            later = next(t for t in texts if "limit is 9" in t)
+            self.assertNotIn(f"## {heading}", later)  # a later part: its key is its breadcrumb
+            self.assertEqual(section_of(later, "The limit is 9", title), heading)
+            # Every part's breadcrumb, the first's included, names the section in its own text.
+            self.assertTrue(all(label.startswith(f"{heading} (part ") for label, _ in chunks), [l for l, _ in chunks])
+
+    def test_source_heading_takes_off_an_anchor_a_pilcrow_and_invisible_marks_and_nothing_else(self) -> None:
+        self.assertEqual(ingest.source_heading("Limits {#limits}"), "Limits")
+        self.assertEqual(ingest.source_heading("Limits \u00b6"), "Limits")
+        self.assertEqual(ingest.source_heading("Li\u200bmits\ufeff"), "Limits")
+        for kept in ("`GET /a/<id>`", "GET /a/{id}", "GET /a/:id", "[Reset](https://docs.example/r)", "C\\D",
+                     "Legal \u00b6 12", "Size {#} limit"):
+            self.assertEqual(ingest.source_heading(kept), kept)
+
+    def test_the_fold_keeps_inner_spaces_and_punctuation(self) -> None:
+        self.assertNotEqual(ingest.folded_heading("rate limits"), ingest.folded_heading("ratelimits"))
+        self.assertNotEqual(ingest.folded_heading("rate limits"), ingest.folded_heading("rate-limits"))
+        self.assertEqual(ingest.folded_heading("  Rate Limits "), ingest.folded_heading("rate limits"))
+
+    def test_an_h1_added_below_or_a_heading_added_above_the_page_s_h1_leaves_every_key(self) -> None:
+        def key(markdown: str, marker: str) -> str:
+            title, chunks = ingest.chunk_page(markdown, "", 6000)
+            text = ingest.render_chunk(title, chunks[0][0], "https://docs.example/guide", chunks[0][1])
+            return section_of(text, marker, title)
+
+        before = "# Guide\n\nIntro text.\n\n## Limits\n\nThe limit is 5.\n"
+        for after in (before + "\n# Appendix\n\nMore text.\n",
+                      "## Notice\n\nRead this.\n\n" + before,
+                      "Banner text.\n\n" + before):
+            for marker in ("Intro text.", "The limit is 5."):
+                self.assertEqual(key(before, marker), key(after, marker), (after, marker))
+        self.assertEqual(key(before + "\n# Appendix\n\n## Limits\n\nThe limit is 9.\n", "The limit is 9."),
+                         "Appendix > Limits")
+
+    def test_a_later_part_of_a_repeated_section_carries_the_note(self) -> None:
+        filler = "Requests are counted per workspace and reset every minute. " * 40
+        markdown = (f"# Guide\n\n## Limits\n\n{filler}\n\n{filler}\n\nThe limit is 9.\n\n"
+                    "## Limits\n\nThe limit is 5.\n")
+        title, chunks = ingest.chunk_page(markdown, "", 1500)
+        later = [body for label, body in chunks if re.search(r"\(part (?!1 of)\d+ of \d+\)$", label)]
+        self.assertGreaterEqual(len(later), 2)
+        for body in later:
+            self.assertTrue(body.startswith(ingest.REPEATED_PATH_NOTE + "\n"), body[:100])
+
     def test_sections_the_service_matches_as_one_key_are_marked_as_repeated(self) -> None:
         # The service folds a key as lower(trim(unaccent(...))): Lodz and Łódź are one key to it, Café and CAFE too.
-        # Each keeps its own text, never a number, and each carries the note; Rome, folded alike with nothing, does not.
+        # Each keeps its own text, never a number, and each carries the note; Oslo, folded alike with nothing, does not.
         markdown = ("# Cities\n\n## Lodz\n\nfirst\n\n## Łódź\n\nsecond\n\n## Café\n\nthird\n\n## CAFE\n\nfourth\n\n"
-                    "## Rome\n\nfifth\n")
+                    "## Oslo\n\nfifth\n")
         repeated: list[str] = []
         title, chunks = ingest.chunk_page(markdown, "", 6000, repeated=repeated)
         text = ingest.render_chunk(title, chunks[0][0], "https://docs.example/cities", chunks[0][1])
         sections = [section_of(text, word, title) for word in ("first", "second", "third", "fourth", "fifth")]
-        self.assertEqual(sections, ["Lodz", "Łódź", "Café", "CAFE", "Rome"])
+        self.assertEqual(sections, ["Lodz", "Łódź", "Café", "CAFE", "Oslo"])
         for heading in ("Lodz", "Łódź", "Café", "CAFE"):
             self.assertIn(f"## {heading}\n\n{ingest.REPEATED_PATH_NOTE}\n", text)
-        self.assertNotIn(f"## Rome\n\n{ingest.REPEATED_PATH_NOTE}", text)
+        self.assertNotIn(f"## Oslo\n\n{ingest.REPEATED_PATH_NOTE}", text)
         self.assertEqual(repeated, ["Lodz", "Café"])
         self.assertEqual(ingest.folded_heading("Łódź"), ingest.folded_heading(" LODZ "))
         self.assertNotEqual(ingest.folded_heading("rate-limits"), ingest.folded_heading("rate limits"))
@@ -857,12 +916,38 @@ class WriteLoopTests(unittest.TestCase):
         code, report = self.write("--all")
         self.assertEqual(report["instances"][INSTANCE], {
             "completed": 1, "already_written": 2, "failed": 0, "refused": 0, "pending": 0, "unknown": 0,
-            "not_attempted": 0,
+            "not_attempted": 0, "held_repeated_path": 0,
         })
         _, status = run_main(["status", "--run", self.run_dir])
         self.assertEqual(status["instances"][INSTANCE]["completed"], 3)
         # Every chunk's current version is the one written; none is left outdated.
         self.assertEqual(status["instances"][INSTANCE]["outdated"], 0)
+
+    def test_a_refresh_that_repeats_a_heading_path_holds_its_chunk_until_the_keys_allow_for_it(self) -> None:
+        # Keys settled on a corpus with no repeated path; the page then gains a second `Limits`. Sent as it is, both
+        # sections' records would share one key, so the chunk is held until the run is told the keys allow for it.
+        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n")
+        run_main(["prepare", "--run", self.run_dir])
+        code, report = self.write("--all")
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 3))
+        sent = self.calls("--no-wait")
+        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n")
+        _, prepared = run_main(["prepare", "--run", self.run_dir, "--refresh"])
+        self.assertEqual(prepared["pages_repeating_a_heading_path"], 1)
+        code, report = self.write("--all")
+        self.assertEqual((code, report["instances"][INSTANCE]["held_repeated_path"]), (1, 1))
+        self.assertEqual(report["instances"][INSTANCE]["already_written"], 2)
+        self.assertEqual(len(report["held_repeated_path"]), 1)
+        self.assertIn("--repeated-paths-keyed", report["held_repeated_path_next"])
+        self.assertEqual(self.calls("--no-wait"), sent)
+        code, report = self.write("--all", "--repeated-paths-keyed")
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
+        self.assertEqual(self.calls("--no-wait"), sent + 1)
+        # Remembered for the run: a later refresh that repeats another path is sent as it is.
+        (self.docs / "gamma.md").write_text("# Gamma\n\n## Usage\n\na\n\n## Usage\n\nb\n")
+        run_main(["prepare", "--run", self.run_dir, "--refresh"])
+        code, report = self.write("--all")
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
 
     def test_a_second_writer_on_the_same_run_is_refused(self) -> None:
         lock = Path(self.run_dir, "run.lock")
@@ -1084,6 +1169,9 @@ class WriteLoopTests(unittest.TestCase):
         code, report = self.write("--chunks", chunk)
         self.assertEqual((code, report["instances"][INSTANCE]["refused"]), (1, 1))
         self.assertEqual(self.calls("--no-wait"), sent)
+        # status reads the refusal record too: the last row is the failed resend, the text still refused.
+        _, status = run_main(["status", "--run", self.run_dir])
+        self.assertEqual((status["instances"][INSTANCE]["refused"], status["instances"][INSTANCE]["failed"]), (1, 0))
 
     def test_a_refused_rewrite_of_the_same_text_is_sent_again_with_resend_refused(self) -> None:
         # The report of a refused forced rewrite points at --resend-refused, so that sends it; a plain rerun keeps

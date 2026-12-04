@@ -3,7 +3,7 @@ record's text key by ``lower(trim(unaccent(value)))``, so two section names this
 source character maps to its replacement; an empty replacement drops the character (a combining mark). Every source is
 one character, so translating character by character is what ``unaccent`` does.
 
-Generated, do not edit, from PostgreSQL 16's ``tsearch_data/unaccent.rules`` (1650 rules): each line of that file
+Generated, do not edit, from PostgreSQL's ``tsearch_data/unaccent.rules`` (1650 rules): each line of that file
 is ``<source>\t<replacement>`` or a lone ``<source>``; the replacement is stripped of surrounding whitespace, as
 PostgreSQL's rules parser does. The rules are distributed under the PostgreSQL License:
 

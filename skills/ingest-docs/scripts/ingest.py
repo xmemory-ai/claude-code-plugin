@@ -79,6 +79,13 @@ REFUSED_NEXT = (
     "--mutations-file <file>`; if a record would clear a required field, change the description so extraction "
     "gives that field a value or leaves it out to keep the stored one, then rerun with --resend-refused"
 )
+# What to do about a chunk held for a repeated heading path; the report carries it when there is one.
+REPEATED_PATH_NEXT = (
+    "these chunks hold a heading path their page uses for more than one section, which a key on its section cannot "
+    "tell apart: written as they are, those sections' records would share one key. Key every type keyed on its "
+    "section on a value its records state as well, such as the thing's name, marked required (check the change "
+    "with `xmemcli schema dry-run` first), then rerun with --repeated-paths-keyed, which the run remembers"
+)
 # Pause before asking again for a finished write's report, times the attempt.
 REPORT_RETRY_SECONDS = 5
 USER_AGENT = "xmemory-ingest-docs/1.0 (+https://xmemory.ai)"
@@ -864,6 +871,8 @@ class Block:
     source: str = ""
     # The source texts of the headings this block sits under, outermost first (`qualify_headings`).
     chain: tuple[str, ...] = ()
+    # The page's first H1 when something comes before it: its line stays, keyed on the page title (`chunk_page`).
+    title_of_page: bool = False
 
 
 def source_heading(raw: str) -> str:
@@ -1134,13 +1143,14 @@ def page_units(blocks: list[Block], max_chars: int) -> list[Unit]:
     below = [lv for lv in levels if lv > top]
     units: list[Unit] = []
     for head, section in split_on(blocks, top):
-        path = [head.title] if head is not None else []
+        path = [head.source or head.title] if head is not None and not head.title_of_page else []
         unit = Unit(path, section)
         if unit.length <= max_chars or not below:
             units.extend(split_unit(unit, max_chars))
             continue
         for sub_head, sub_blocks in split_on(section, below[0]):
-            sub_path = path + [sub_head.title] if sub_head is not None and sub_head is not head else path
+            sub_path = (path + [sub_head.source or sub_head.title]
+                        if sub_head is not None and sub_head is not head and not sub_head.title_of_page else path)
             units.extend(split_unit(Unit(sub_path, sub_blocks), max_chars))
     # A section that is only its heading (its content all sits in subsections) rides along with
     # the next unit rather than becoming a chunk of its own.
@@ -1295,6 +1305,12 @@ def qualify_headings(blocks: list[Block], title: str) -> list[str]:
         if block.kind != "heading":
             block.chain = tuple(name for _, name in stack)
             continue
+        if block.title_of_page:
+            # The page title's own line: keyed on the title, under no heading, and no heading's parent.
+            stack.clear()
+            block.source, block.chain = title, ()
+            headings.append((block, title))
+            continue
         while stack and stack[-1][0] >= block.level:
             stack.pop()
         parents = [name for _, name in stack]
@@ -1302,12 +1318,15 @@ def qualify_headings(blocks: list[Block], title: str) -> list[str]:
         block.source, block.chain = own, tuple(parents)
         headings.append((block, " > ".join([*parents, own])))
         stack.append((block.level, own))
+    # Text before the first heading sits under the page title; with the title's own line it is one section,
+    # counted once.
     intro = bool(blocks) and blocks[0].kind != "heading" and bool(title)
+    counted_intro = intro and not any(b.title_of_page for b in blocks)
     counts: dict[str, int] = {}
-    for key in [folded_heading(path) for _, path in headings] + ([folded_heading(title)] if intro else []):
+    for key in [folded_heading(path) for _, path in headings] + ([folded_heading(title)] if counted_intro else []):
         counts[key] = counts.get(key, 0) + 1
     repeated: dict[str, str] = {}
-    if intro and counts[folded_heading(title)] > 1:
+    if intro and counts.get(folded_heading(title), 0) > 1:
         repeated[folded_heading(title)] = title
         blocks.insert(0, Block("text", REPEATED_PATH_NOTE))
     for block, path in headings:
@@ -1326,12 +1345,17 @@ def chunk_page(
     (`qualify_headings`) are added to ``repeated`` when one is given."""
     text, front_title = normalise(markdown)
     blocks = parse_blocks(text)
+    # The page's first H1 is its title, in its own text, wherever it stands, and no heading below it takes it into its
+    # path: a later H1, or a heading put above it, leaves every other section's key as it was. It is dropped when it
+    # opens the page; else its line stays, keyed on the title, so the text under it keeps the title as its key.
     title = ""
-    headings = [i for i, b in enumerate(blocks) if b.kind == "heading"]
-    h1s = [i for i in headings if blocks[i].level == 1]
-    if headings and len(h1s) == 1 and headings[0] == h1s[0]:
-        title = blocks[h1s[0]].title
-        del blocks[h1s[0]]
+    h1s = [i for i, b in enumerate(blocks) if b.kind == "heading" and b.level == 1]
+    if h1s:
+        title = blocks[h1s[0]].source or blocks[h1s[0]].title
+        if h1s[0] == 0:
+            del blocks[0]
+        else:
+            blocks[h1s[0]].title_of_page = True
     title = title or title_hint or front_title
     if not blocks:
         return title, []
@@ -1340,9 +1364,16 @@ def chunk_page(
         repeated.extend(repeats)
     if blocks_length(blocks) <= max_chars:
         return title, [("", join_blocks(blocks))]
+    repeated_keys = {folded_heading(path) for path in repeats}
     chunks = []
     for group in pack_units(page_units(blocks, max_chars), max_chars):
         body = join_blocks([b for unit in group for b in unit.blocks])
+        lead = group[0]
+        if lead.part is not None and lead.part[0] > 1:
+            # A later part starts inside its section, under no heading line: the note goes first when its path repeats.
+            path = " > ".join(lead.trail if lead.trail is not None else lead.path) or title or fallback_title
+            if folded_heading(path) in repeated_keys:
+                body = f"{REPEATED_PATH_NOTE}\n\n{body}"
         chunks.append((section_label(group), body))
     return title, chunks
 
@@ -1474,6 +1505,8 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
                 "hash": content_hash(text),
                 "file": f"chunks/{chunk_id}.md",
                 "oversize": len(text) > max_chars + 500,
+                # Holds a heading path its page repeats: `write` holds it until the run's keys allow for that.
+                "repeated": REPEATED_PATH_NOTE in text,
             })
     for stale in run.chunk_dir.glob("*.md"):
         if stale.stem not in used_ids:
@@ -2383,10 +2416,20 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
     chunks = select_chunks(manifest, args)
     latest = state_by_instance(run)
     tasks: list[Task] = []
-    buckets = ("completed", "already_written", "failed", "refused", "pending", "unknown", "not_attempted")
+    buckets = ("completed", "already_written", "failed", "refused", "pending", "unknown", "not_attempted",
+               "held_repeated_path")
     counts = {i: dict.fromkeys(buckets, 0) for i in instances}
     held: list[dict[str, Any]] = []  # unknown from earlier runs: listed, so each can be checked
     held_refused: list[dict[str, Any]] = []  # refused in an earlier run: never sent again as it is
+    # A chunk with a heading path its page repeats is sent only once the run is told every section-keyed type is keyed
+    # on a value its records state as well (--repeated-paths-keyed, kept in the run's config): a refresh that brings a
+    # repeat to a corpus whose keys were settled without one stops here rather than merging two sections' records.
+    config = run.load_config()
+    if args.repeated_paths_keyed and not config.get("repeated_paths_keyed"):
+        config["repeated_paths_keyed"] = True
+        run.save_config(config)
+    repeats_keyed = bool(config.get("repeated_paths_keyed"))
+    held_repeated: list[dict[str, Any]] = []
     for chunk in chunks:
         for instance in instances:
             row = latest.get(instance, {}).get(chunk["id"])
@@ -2418,6 +2461,11 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
             # This same text still in flight is collected first, even under --force: a second
             # copy sent while the first is being processed would land beside it, its id lost.
             resume = row.get("write_id") if row and status in ("queued", "pending") else None
+            if resume is None and chunk.get("repeated") and not repeats_keyed:
+                counts[instance]["held_repeated_path"] += 1
+                held_repeated.append({"chunk": chunk["id"], "instance": instance, "page": chunk["url"],
+                                      "section": chunk["section"]})
+                continue
             tasks.append(Task(chunk, instance, resume))
     writer = Writer(run, cli, args)
     total = len(tasks)
@@ -2494,6 +2542,9 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
         "refused": (refused + held_refused)[:20],
         "refused_count": len(refused) + len(held_refused),
         **({"refused_next": REFUSED_NEXT} if refused or held_refused else {}),
+        "held_repeated_path": held_repeated[:20],
+        "held_repeated_path_count": len(held_repeated),
+        **({"held_repeated_path_next": REPEATED_PATH_NEXT} if held_repeated else {}),
         "seconds": int(time.monotonic() - started),
         "log": str(run.state),
     }
@@ -2506,7 +2557,7 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
         return 130
     if writer.stop_reason:
         return 3
-    return 1 if failures or unknown or refused or held_refused else 0
+    return 1 if failures or unknown or refused or held_refused or held_repeated else 0
 
 
 class RunLock:
@@ -2818,6 +2869,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--resend-refused", action="store_true",
         help="Send again the chunks whose earlier write was refused, once the instance's description makes "
              "extraction state what the refusal named",
+    )
+    p.add_argument(
+        "--repeated-paths-keyed", action="store_true",
+        help="Send chunks with a heading path their page repeats: every type keyed on its section is keyed on a "
+             "value its records state as well. Remembered for the run",
     )
     p.add_argument(
         "--mark-stored", action="store_true",

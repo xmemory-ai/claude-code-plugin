@@ -288,9 +288,13 @@ A primary key is a **unique constraint**: two mentions with the same key values 
   chunk, and `prepare` reports those pages. The path cannot tell such sections apart, and neither
   can their order on the page, which changes when the page does. Where the corpus repeats a path,
   key any type keyed on its section on a value its records state as well, such as the thing's
-  name (`[source_url, section, name]`), marked `required: true`. A record that states no such
-  value is refused, with a fix line in the write's result: that section's thing is left out
-  rather than stored under another section's key.
+  name (`[source_url, section, name]`), marked `required: true`. A write with a record that
+  states no such value is refused whole, with a fix line for that record: nothing of the chunk is
+  stored, and `write` holds it. Change the description so extraction leaves such a record out,
+  then `--resend-refused`: that section's thing is left out, rather than stored under another
+  section's key, and the chunk's other records are stored. `write` holds every chunk with a
+  repeated path until it is told the keys allow for it: pass `--repeated-paths-keyed` once the
+  keys are settled so (the run remembers it).
 - **Settle keys in the pilot.** A key can never be removed later, and changing one needs the
   stored records to be distinct under the new key — `xmemcli schema dry-run` says whether they
   are. A documentation corpus mentions the same things in many sections, so the pilot is the
@@ -411,15 +415,16 @@ Check, and say what you see:
   `report_error` landed but its report could not be read: look at that write in the Console.
 - **`came out without its key`** — a keyed object was extracted without a key value; the server
   refuses such a write (`refused`, below). Fix the key or the description that should fill it.
-- **`refused`** — nothing of that write was stored: a record extracted from the chunk leaves out
-  a key part or a required field, or would clear a required field. The report lists the chunk
-  under `refused` with the server's message, which gives a line with its fix for each of up to 20
+- **`refused`** — nothing of that write was stored: a record extracted from the chunk leaves out a
+  key part or a required field, or would clear a required field. The report lists the chunk under
+  `refused` with the server's message, which gives a line with its fix for each of up to 20
   incomplete records, and those records under `records_to_fix` (up to 100 a write, with
-  `more_incomplete_records` counting the rest), each with what is `missing` and what it `would_clear`. A key part or
-  required field the chunk states needs a description that makes extraction state it; one the
-  docs do not state every time the thing is mentioned does not belong in the key, or should not be
-  required (see [Keys](#keys-settle-them-in-the-pilot)). A required field a record would clear
-  needs a description that gives it a value or leaves it out, so the stored value stays.
+  `more_incomplete_records` counting the rest), each with what is `missing` and what it
+  `would_clear`. A key part or required field the chunk states needs a description that makes
+  extraction state it; one the docs do not state every time the thing is mentioned does not belong
+  in the key, or should not be required (see [Keys](#keys-settle-them-in-the-pilot)). A required
+  field a record would clear needs a description that gives it a value or leaves it out, so the
+  stored value stays.
 - **`merged_field_conflicts`** — the server merged records whose values disagree: the key may be
   too coarse. Other `server_notes` buckets are counts for information.
 - **`overwrote … value(s)`** — a write changed a record an earlier chunk wrote, and the warning
@@ -593,9 +598,12 @@ version stored: unkeyed records may now appear twice.
 ## Finish
 
 Summarise: instances (name and id), chunks written, how many questions answered, the gaps and
-proposed fixes. Offer to connect the instances for later sessions — the plugin's `connect`
-skill records the binding, and `xmemcli instance setup <id>` prints the MCP entry. The run
-directory stays: when the docs change, run `discover` on the same sources (the saved scope
-applies), `prepare --refresh`, and `write --all`; only chunks whose text changed are written
-again. Records from sections that were removed, and the earlier values of changed ones that the
-new text does not overwrite, stay in the instance.
+proposed fixes. Offer to connect the instances for later sessions — the plugin's `connect` skill
+records the binding, and `xmemcli instance setup <id>` prints the MCP entry. The run directory
+stays: when the docs change, run `discover` on the same sources (the saved scope applies),
+`prepare --refresh`, and `write --all`; only chunks whose text changed are written again. If the
+refresh brings a heading path a page repeats and the keys were settled without one, `write` holds
+those chunks under `held_repeated_path`: key the section-keyed types on a value their records
+state as well (Keys, above; check the change with `xmemcli schema dry-run`), then write again with
+`--repeated-paths-keyed`. Records from sections that were removed, and the earlier values of
+changed ones that the new text does not overwrite, stay in the instance.
