@@ -775,9 +775,12 @@ class ChunkingTests(unittest.TestCase):
     def test_pages_whose_sources_xmemory_reads_as_one_are_held_and_reported(self) -> None:
         # `/API` and `/api` are two pages, but a key on `[source_url, section]` reads their `Source:` lines alike, so
         # each page's `Limits` would take the other's key: both pages are held as a repeated path is, and `prepare`
-        # names them. `/v1.10/api` and `/v11.0/api` differ in more than case and are not held.
-        urls = ("https://d.example/API", "https://d.example/api", "https://d.example/v1.10/api",
-                "https://d.example/v11.0/api")
+        # names them; so are pages whose sources differ in a dash or an apostrophe xmemory reads alike. Sources that
+        # differ in punctuation alone are held too (`/v1.10` and `/v11.0`), the safe side; `/other` is not. An exclude
+        # of one exact URL (`=URL`) leaves its case twin in, and alone.
+        urls = ("https://d.example/API", "https://d.example/api", "https://d.example/rate–limits",
+                "https://d.example/rate-limits", "https://d.example/what’s-new", "https://d.example/what's-new",
+                "https://d.example/v1.10/api", "https://d.example/v11.0/api", "https://d.example/other")
         with tempfile.TemporaryDirectory() as tmp:
             run = ingest.Run(os.path.join(tmp, "run"))
             run.ensure()
@@ -787,9 +790,104 @@ class ChunkingTests(unittest.TestCase):
                                             "in_scope": True, "body_file": f"p{n}.md"} for n, url in enumerate(urls)])
             code, prepared = run_main(["prepare", "--run", str(run.root)])
             held = {row["url"]: row["repeated"] for row in ingest.read_jsonl(run.manifest)}
-        self.assertEqual(code, 0)
-        self.assertEqual(held, dict(zip(urls, (True, True, False, False))))
-        self.assertEqual((prepared["pages_sharing_a_source"], prepared["shared_sources"]), (2, [list(urls[:2])]))
+            self.assertEqual(code, 0)
+            self.assertEqual(held, dict(zip(urls, (*[True] * 8, False))))
+            self.assertEqual(
+                (prepared["pages_sharing_a_source"], prepared["shared_sources"]),
+                (8, [list(urls[0:2]), list(urls[2:4]), list(urls[4:6]), list(urls[6:8])]),
+            )
+            code, prepared = run_main(["prepare", "--run", str(run.root), "--exclude", "=https://d.example/API"])
+            held = {row["url"]: row["repeated"] for row in ingest.read_jsonl(run.manifest)}
+        self.assertEqual((code, held["https://d.example/api"], "https://d.example/API" in held), (0, False, False))
+        self.assertEqual(prepared["pages_sharing_a_source"], 6)
+
+    def test_source_key_reads_alike_every_source_xmemory_reads_alike(self) -> None:
+        # The service compares `lower(trim(unaccent(value)))`: case, accents, outer spaces and the punctuation unaccent
+        # rewrites (dashes, curly quotes and primes, a modifier letter apostrophe, full-width forms, an ellipsis, a
+        # fraction) all read alike here, since every mark, space and punctuation counts for nothing.
+        base = "https://d.example/"
+        for a, b in (("API", "api"), ("Café", "cafe"), (unicodedata.normalize("NFD", "café"), "cafe"),
+                     (" what's ", "what's"), ("rate–limits", "rate-limits"), ("rate—limits", "rate-limits"),
+                     ("what’s", "what's"), ("whatʼs", "what's"), ("“q”", '"q"'),
+                     ("ＡＰＩ！", "API!"), ("more…", "more..."), ("rate½", "rate 1/2"),
+                     ("soft­hyphen", "soft-hyphen"), ("v1.10", "v11.0"), ("a-b", "ab")):
+            self.assertEqual(ingest.source_key(base + a), ingest.source_key(base + b), (a, b))
+        for a, b in (("api", "apis"), ("v1", "v2"), ("guide", "guides/x")):
+            self.assertNotEqual(ingest.source_key(base + a), ingest.source_key(base + b), (a, b))
+
+    @unittest.skipUnless(os.environ.get("UNACCENT_RULES"), "set UNACCENT_RULES to PostgreSQL unaccent.rules files")
+    def test_source_key_folds_every_unaccent_rule_alike(self) -> None:
+        # As for `match_key`: every character a rule replaces, inside a URL, gives the source the key its replacement
+        # gives it, so no two sources the service matches as one key read apart; the black-letter capital H, which the
+        # releases read otherwise, aside.
+        for path in os.environ["UNACCENT_RULES"].split(os.pathsep):
+            rules = {}
+            for line in Path(path).read_text(encoding="utf-8").splitlines():
+                source, _, replacement = line.partition("\t")
+                replacement = replacement.strip()
+                if len(replacement) >= 2 and replacement[0] == replacement[-1] == '"':
+                    replacement = replacement[1:-1].replace('""', '"')
+                if source:
+                    rules[source] = replacement
+            apart = [
+                f"{c!r} -> {rules[c].lower()!r}"
+                for c in sorted(rules)
+                if c != "ℌ"
+                and ingest.source_key(f"https://d.example/a{c}b")
+                != ingest.source_key(f"https://d.example/a{rules[c].lower()}b")
+            ]
+            self.assertEqual(apart, [], path)
+
+    def test_text_after_a_quoted_path_line_keeps_its_section(self) -> None:
+        # A record below the page's own text that reads like a path line took that path as the nearest above it, so
+        # releasing the held chunk moved the record to another section. The chunk now
+        # writes the section's own path line again after such text, so the nearest path line above the record is the
+        # section's, read strictly (a line that starts with the label) or loosely (any line holding it).
+        quote = "Section path: Guide > Examples"
+
+        def loose_section(text: str, marker: str) -> str:
+            for line in reversed(text[: text.index(marker)].splitlines()):
+                if found := ingest.quoted_paths(line):
+                    return found[0]
+            return ""
+
+        shapes = {
+            "a fenced example": ("```\n" + quote + "\n```", "Guide > Limits"),
+            "a list": ("- " + quote, "Guide > Limits"),
+            "a quote": ("> " + quote, "Guide > Limits"),
+            "a table": ("| Line |\n| --- |\n| " + quote + " |", "Guide > Limits"),
+            "a paragraph": ("Write it as: " + quote, "Guide > Limits"),
+        }
+        for shape, (block, own) in shapes.items():
+            with self.subTest(shape):
+                markdown = f"# Guide\n\n## Limits\n\nIntro.\n\n{block}\n\nThe limit is 5.\n\n## Examples\n\nx\n"
+                repeated: list[str] = []
+                title, chunks = ingest.chunk_page(markdown, "", 6000, repeated=repeated)
+                text = ingest.render_chunk(title, chunks[0].label, "https://d.example/g", chunks[0].body)
+                self.assertEqual((section_of(text, "The limit is 5.", title), loose_section(text, "The limit is 5.")),
+                                 (own, own))
+                # The line written again counts for nothing: only the quoted path repeats.
+                self.assertEqual(repeated, ["Guide > Examples"])
+        markdown = f"# Guide\n\n## Limits ({quote})\n\nThe limit is 5.\n"
+        title, chunks = ingest.chunk_page(markdown, "", 6000)
+        text = ingest.render_chunk(title, chunks[0].label, "https://d.example/g", chunks[0].body)
+        own = f"Guide > Limits ({quote})"
+        self.assertEqual((section_of(text, "The limit is 5.", title), loose_section(text, "The limit is 5.")),
+                         (own, own))
+
+    def test_an_unclosed_code_block_in_a_list_past_the_hard_limit_repeats_no_line(self) -> None:
+        # A fence the page never closes runs to the end of its list item: each piece cut from it is fenced, and every
+        # line of the code is in one piece alone, the last one included.
+        code = [f"echo step {i:04d} " + "x" * 60 for i in range(300)]
+        block = "- Run this:\n\n" + "\n".join("  " + line for line in ["```bash", *code])
+        _, chunks = ingest.chunk_page(f"# Guide\n\n## Steps\n\n{block}\n", "", ingest.MAX_CHARS_DEFAULT)
+        pieces = [c.body for c in chunks if "echo step" in c.body]
+        self.assertGreater(len(pieces), 1)
+        for body in pieces:
+            # Opened and closed inside the list item, the closing fence as indented as the opening one.
+            self.assertEqual((body.count("  ```bash"), body.count("```"), len(re.findall(r"^  ```$", body, re.M))),
+                             (1, 2, 1), body[:80])
+        self.assertEqual([sum(line in body for body in pieces) for line in code], [1] * len(code))
 
     def test_a_code_block_stays_whole_up_to_the_hard_limit_wherever_it_stands(self) -> None:
         # About 9,000 characters of code, past the chunk size and under the hard limit: one chunk holds all of it in a
@@ -824,6 +922,13 @@ class ChunkingTests(unittest.TestCase):
                 _, chunks = ingest.chunk_page(markdown, "", ingest.MAX_CHARS_DEFAULT)
                 for whole in (code[:60], code[60:]) if shape == "two fences in a list" else (code,):
                     self.assertTrue(any(all(line in c.body for line in whole) for c in chunks))
+
+    def test_a_list_notes_only_the_code_inside_it(self) -> None:
+        # Its own fence, by its lines within the list; a code block after the list is a block of its own.
+        markdown = "- Run:\n\n  ```\n  a\n  ```\n- Done.\n\nText.\n\n```\nb\n```\n\n    c\n"
+        blocks = ingest.parse_blocks(markdown)
+        self.assertEqual([(b.kind, b.code) for b in blocks],
+                         [("text", ((2, 5, "fence"),)), ("text", ()), ("fence", ()), ("code", ())])
 
     def test_a_code_block_inside_a_list_past_the_hard_limit_is_cut_into_fenced_pieces(self) -> None:
         code = [f"echo step {i:04d} " + "x" * 60 for i in range(300)]
@@ -1055,6 +1160,15 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual([p["in_scope"] for p in pages], [True, False])
         ingest.apply_scope(pages, [], ["invoices"])
         self.assertEqual([p["in_scope"] for p in pages], [True, False])
+
+    def test_a_filter_of_one_exact_url_names_that_page_alone(self) -> None:
+        # Filters read a page's URL case aside, so none can single out one of two pages whose URLs differ only in
+        # case; `=URL` names the page at exactly that URL, and no other.
+        pages = [{"url": url} for url in ("https://d.example/API", "https://d.example/api", "https://d.example/API/v2")]
+        ingest.apply_scope(pages, [], ["=https://d.example/API"])
+        self.assertEqual([p["in_scope"] for p in pages], [False, True, True])
+        ingest.apply_scope(pages, ["=https://d.example/api"], [])
+        self.assertEqual([p["in_scope"] for p in pages], [False, True, False])
 
 
 class HtmlTests(unittest.TestCase):
