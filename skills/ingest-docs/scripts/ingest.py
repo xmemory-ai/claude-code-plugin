@@ -1249,7 +1249,7 @@ LATIN_LETTER = re.compile(
 # (`Þ` as `th`, `©` as `(C)`), from PostgreSQL's unaccent rules.
 MATCH_LETTERS = {
     "©": "c", "®": "r", "Ð": "d", "Þ": "th", "ð": "d", "þ": "th", "ĸ": "q",
-    "Ŋ": "n", "ŋ": "n", "Ɖ": "d", "Ɩ": "i", "ɧ": "h", "ᴆ": "d", "ᵻ": "i",
+    "Ŋ": "n", "ŋ": "n", "Ɖ": "d", "Ɩ": "i", "Ʀ": "r", "ɧ": "h", "ᴆ": "d", "ᵻ": "i",
     "ᵾ": "u", "₠": "ce", "₢": "cr", "₣": "fr", "₤": "l", "₧": "pts", "₹": "rs",
     "₺": "tl", "℗": "p", "℘": "p", "℞": "rx", "Ꝥ": "th", "ꝥ": "th",
     "Ꝧ": "th", "ꝧ": "th", "ꝱ": "d", "ꝲ": "l", "ꝳ": "m", "ꝴ": "n", "ꝵ": "r",
@@ -1257,32 +1257,41 @@ MATCH_LETTERS = {
 }
 
 
-@functools.lru_cache(maxsize=None)
-def _match_letters(char: str) -> str:
-    """One character as `match_key` reads it: its letters and digits, casefolded, with no mark, space or punctuation."""
+def _letters(char: str) -> str:
+    """The letters a character stands for: MATCH_LETTERS's, those its Latin letter name gives, or the character."""
     if char in MATCH_LETTERS:
         return MATCH_LETTERS[char]
+    named = LATIN_LETTER.match(unicodedata.name(char, ""))
+    return named.group(1).lower() if named else char
+
+
+@functools.lru_cache(maxsize=None)
+def _match_letters(char: str) -> str:
+    """One character as `match_key` reads it: its letters and digits, casefolded, with no mark, space or punctuation.
+    The letters a character stands for are looked up both before casefolding and after, so a capital and its small
+    letter fold alike whichever of the two has the name or the entry."""
     out: list[str] = []
     for part in unicodedata.normalize("NFKD", char):
         if unicodedata.combining(part):
             continue  # dropped before casefolding, which would read a Greek iota subscript as a letter
-        named = LATIN_LETTER.match(unicodedata.name(part, ""))
-        for c in unicodedata.normalize("NFKD", (named.group(1) if named else part).casefold()):
-            category = unicodedata.category(c)
-            if category[0] == "N":
-                value = unicodedata.numeric(c, None)
-                out.append(str(int(value)) if value is not None and value == int(value) else c)
-            elif category[0] == "L" and category != "Lm" and not unicodedata.combining(c):
-                out.append(c)
+        for folded in unicodedata.normalize("NFKD", _letters(part).casefold()):
+            for c in unicodedata.normalize("NFKD", _letters(folded)):
+                category = unicodedata.category(c)
+                if category[0] == "N":
+                    value = unicodedata.numeric(c, None)
+                    out.append(str(int(value)) if value is not None and value == int(value) else c)
+                elif category[0] == "L" and category != "Lm" and not unicodedata.combining(c):
+                    out.append(c)
     return "".join(out)
 
 
 def match_key(text: str) -> str:
-    """A section name folded more loosely than xmemory's key matching ever reads one, `lower(trim(unaccent(name)))`:
+    """A section name folded more loosely than xmemory's key matching reads one, `lower(trim(unaccent(name)))`:
     case, accents and other marks, spacing and punctuation all count for nothing, and a letter counts as the letters
-    its name gives (`Łódź` reads `lodz`, `Timeout½` and `Timeout 1/2` both `timeout12`). Two names xmemory may match
-    as one key always fold alike here, whatever PostgreSQL release it runs; the price is that some names it tells
-    apart (`rate limits`, `rate-limits`) fold alike too."""
+    its name gives (`Łódź` reads `lodz`, `Timeout½` and `Timeout 1/2` both `timeout12`). Two names xmemory matches as
+    one key fold alike here on PostgreSQL 18 and later; releases before 18 also read the black-letter capital H as
+    `x`, which this reads as `h`. The price is that some names xmemory tells apart (`rate limits`, `rate-limits`) fold
+    alike too."""
     return "".join(_match_letters(char) for char in text)
 
 
@@ -1301,7 +1310,7 @@ def assign_paths(blocks: list[Block], title: str) -> list[str]:
     or below a section leaves its path as it was. Text before the first heading sits under the page title.
 
     A path the page uses for more than one section, compared by `match_key` (the text before the first heading counts
-    as one under the page title, unless an H1 the page is titled by follows it), keeps its own text and is never
+    as one under the page title, unless that heading is an H1 of the title's own text), keeps its own text and is never
     numbered, since a number moves when the page changes; each such section, and that text, carries
     REPEATED_PATH_NOTE instead. Returns the repeated paths as the page first writes them."""
     stack: list[tuple[int, str]] = []
@@ -1319,7 +1328,10 @@ def assign_paths(blocks: list[Block], title: str) -> list[str]:
     counts: dict[str, int] = {}
     for key in keys:
         counts[key] = counts.get(key, 0) + 1
-    if intro and not any(block.level == 1 and key == title_key for block, key in zip(headings, keys)):
+    # Text before the first heading is one section with that heading only when it is an H1 of the title's own text, the
+    # page's title line; else it is a section of its own under the title, which a heading of that text repeats.
+    opens_with_title = bool(headings) and headings[0].level == 1 and keys[0] == title_key
+    if intro and not opens_with_title:
         counts[title_key] = counts.get(title_key, 0) + 1
     repeated: dict[str, str] = {}
     if intro and counts.get(title_key, 0) > 1:
@@ -1834,12 +1846,8 @@ class Writer:
             row["error"] = error[:2000]
         if rejection is not None:
             row["rejection"] = rejection
-        line = json.dumps(row, ensure_ascii=False) + "\n"
         with self.lock:
-            with self.run.state.open("a", encoding="utf-8") as handle:
-                handle.write(line)
-                handle.flush()
-                os.fsync(handle.fileno())
+            append_log(self.run.state, [row])
 
     def halt(self, reason: str) -> None:
         with self.lock:
@@ -2326,12 +2334,13 @@ class WriteLog:
         self.attempts: dict[tuple[str, str], list[Attempt]] = {}
         self.instances: list[str] = []
         self.repeats_keyed: set[str] = set()
+        # An instance id is read in one spelling, so rows a run logged under another are the same instance's.
         for row in read_jsonl(run.instance_log):
-            self.name(row["instance"])
+            self.name(row["instance"].lower())
             if row["status"] == REPEATS_KEYED:
-                self.repeats_keyed.add(row["instance"])
+                self.repeats_keyed.add(row["instance"].lower())
         for row in read_jsonl(run.state):
-            self.add(row)
+            self.add({**row, "instance": row["instance"].lower()})
 
     def name(self, instance: str) -> None:
         if instance not in self.instances:
@@ -2408,8 +2417,17 @@ def next_step(
 
 
 def append_log(path: Path, rows: list[dict[str, Any]]) -> None:
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+    """Append rows to a log, one JSON line each, and sync it. A last line a stopped run cut short is ended first, so
+    the first row appended stays a line of its own rather than joining the broken one, which `read_jsonl` skips."""
+    text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+    with path.open("a+b") as handle:
+        if handle.seek(0, os.SEEK_END):
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                text = "\n" + text
+        handle.write(text.encode("utf-8"))
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 def state_by_instance(run: Run) -> dict[str, dict[str, dict[str, Any]]]:
@@ -2428,7 +2446,8 @@ def state_by_instance(run: Run) -> dict[str, dict[str, dict[str, Any]]]:
 def select_chunks(manifest: list[dict[str, Any]], args: argparse.Namespace) -> list[dict[str, Any]]:
     if args.all:
         return manifest
-    wanted = [c.strip() for c in args.chunks.split(",") if c.strip()]
+    # Each chunk once, however often it is named: a chunk named twice would be sent twice.
+    wanted = list(dict.fromkeys(c.strip() for c in args.chunks.split(",") if c.strip()))
     by_id = {row["id"]: row for row in manifest}
     unknown = [c for c in wanted if c not in by_id]
     if unknown:
@@ -2439,9 +2458,10 @@ def select_chunks(manifest: list[dict[str, Any]], args: argparse.Namespace) -> l
 def cmd_write(args: argparse.Namespace) -> int:
     run = Run(args.run)
     run.ensure()
-    instances = list(dict.fromkeys(args.instance))
+    # One spelling per instance: the log keys every row by it, so `A`'s rows and `a`'s are one instance's.
+    instances = list(dict.fromkeys(instance.lower() for instance in args.instance))
     for instance in instances:
-        if not UUID_RE.fullmatch(instance.lower()):
+        if not UUID_RE.fullmatch(instance):
             raise UsageError(f"not an instance id: {instance}")
     # The manifest and the log are read under the lock, so no other `write` or `prepare` can change
     # them between reading what is due and sending it.

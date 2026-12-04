@@ -27,6 +27,7 @@ import stat
 import sys
 import tempfile
 import textwrap
+import unicodedata
 import unittest
 from pathlib import Path
 
@@ -453,29 +454,34 @@ class ChunkingTests(unittest.TestCase):
         # whole counts as the letters its name gives, and a sign the service spells out as its letters.
         for a, b in (("  Rate Limits ", "rate-limits"), ("Łódź", " LODZ "), ("Café", "CAFE"), ("Straße", "STRASSE"),
                      ("Timeout½", "Timeout 1/2"), ("Ærø", "aero"), ("Þing", "thing"), ("Acme©", "Acme (C)"),
-                     ("ﬁle", "file"), ("Ⅻ", "XII"), ("ᾳ", "α")):
+                     ("ﬁle", "file"), ("Ⅻ", "XII"), ("ᾳ", "α"), ("Ↄ", "ↄ"), ("Ʀ", "ʀ")):
             self.assertEqual(ingest.match_key(a), ingest.match_key(b), (a, b))
         for a, b in (("Limits", "Limit"), ("v1", "v2"), ("Timeout½", "Timeout 12x"), ("Oslo", "Osló!x")):
             self.assertNotEqual(ingest.match_key(a), ingest.match_key(b), (a, b))
 
     @unittest.skipUnless(os.environ.get("UNACCENT_RULES"), "set UNACCENT_RULES to PostgreSQL unaccent.rules files")
     def test_the_match_key_folds_every_unaccent_rule_alike(self) -> None:
-        # For each rules file named (os.pathsep between them): every character the rule replaces folds as its
-        # replacement does, so no two names the service matches as one key fold apart. A replacement in double quotes
-        # keeps its spaces (PostgreSQL 17 and later), which the fold reads alike anyway. One rule differs between
-        # releases: the black-letter capital H reads as x up to PostgreSQL 17 and as H from 18; it folds as h.
+        # For each rules file named (os.pathsep between them): every character folds as the service's key for it does,
+        # `lower(unaccent(c))`, so no two names the service matches as one key fold apart. Checked for every character
+        # a rule replaces and for every letter and digit; a replacement in double quotes keeps its spaces (PostgreSQL
+        # 17 and later), which the fold reads alike anyway. One rule differs between releases: the black-letter
+        # capital H reads as x up to PostgreSQL 17 and as H from 18; it folds as h.
         releases_differ = {"ℌ"}
         for path in os.environ["UNACCENT_RULES"].split(os.pathsep):
-            apart = []
+            rules = {}
             for line in Path(path).read_text(encoding="utf-8").splitlines():
                 source, _, replacement = line.partition("\t")
                 replacement = replacement.strip()
                 if len(replacement) >= 2 and replacement[0] == replacement[-1] == '"':
                     replacement = replacement[1:-1].replace('""', '"')
-                if source in releases_differ or not source:
-                    continue
-                if ingest.match_key(source) != ingest.match_key(replacement):
-                    apart.append(f"{source!r} -> {replacement!r}")
+                if source:
+                    rules[source] = replacement
+            letters = (chr(c) for c in range(0x110000) if unicodedata.category(chr(c))[0] in "LN")
+            apart = [
+                f"{c!r} -> {rules.get(c, c).lower()!r}"
+                for c in sorted(set(rules) | set(letters))
+                if c not in releases_differ and ingest.match_key(c) != ingest.match_key(rules.get(c, c).lower())
+            ]
             self.assertEqual(apart, [], path)
 
     def test_an_h1_added_below_or_a_heading_added_above_the_page_s_h1_leaves_every_key(self) -> None:
@@ -563,6 +569,12 @@ class ChunkingTests(unittest.TestCase):
         self.assertTrue(chunks[0].repeated)
         title, chunks = ingest.chunk_page("Banner text.\n\n# Guide\n\nIntro.\n\n## Guide\n\nfive\n", "", 6000)
         self.assertNotIn(ingest.REPEATED_PATH_NOTE, chunks[0][1])
+        # Text above a first heading that is not the title's own line is a section of its own under the title, which
+        # a later H1 of that text repeats.
+        markdown = "---\ntitle: Setup\n---\nIntro text.\n\n# Install\n\nfirst\n\n# Setup\n\nsecond\n"
+        title, chunks = ingest.chunk_page(markdown, "", 6000)
+        self.assertEqual((title, chunks[0].body.count(ingest.REPEATED_PATH_NOTE)), ("Setup", 2))
+        self.assertTrue(chunks[0].repeated)
 
     def test_a_later_part_of_a_repeated_section_carries_the_note(self) -> None:
         filler = "Requests are counted per workspace and reset every minute. " * 40
@@ -1004,7 +1016,10 @@ class WriteLoopTests(unittest.TestCase):
         return sum(1 for line in path.read_text().splitlines() if command in json.loads(line))
 
     def write(self, *extra: str) -> tuple[int, dict]:
-        return run_main(["write", "--run", self.run_dir, "--xmemcli", self.fake, "--instance", INSTANCE,
+        return self.write_to(INSTANCE, *extra)
+
+    def write_to(self, instance: str, *extra: str) -> tuple[int, dict]:
+        return run_main(["write", "--run", self.run_dir, "--xmemcli", self.fake, "--instance", instance,
                          "--concurrency", "1", *extra])
 
     def test_bulk_write_then_rerun_writes_nothing(self) -> None:
@@ -1130,6 +1145,64 @@ class WriteLoopTests(unittest.TestCase):
         _, status = run_main(["status", "--run", self.run_dir])
         mine = status["instances"][INSTANCE]
         self.assertEqual((mine["held_repeated_path"], mine["not_written"]), (1, 2))
+
+    def test_a_chunk_named_twice_is_sent_once(self) -> None:
+        chunk = self.first_chunk()
+        code, report = self.write("--chunks", f"{chunk},{chunk}")
+        self.assertEqual((code, report["chunks_selected"], report["instances"][INSTANCE]["completed"]), (0, 1, 1))
+        self.assertEqual(self.calls("--no-wait"), 1)
+
+    def test_an_instance_id_in_another_case_is_the_same_instance(self) -> None:
+        lettered = "0000abcd-0000-4000-8000-00000000000c"
+        code, report = self.write_to(lettered, "--all")
+        self.assertEqual((code, report["instances"][lettered]["completed"]), (0, 3))
+        code, report = self.write_to(lettered.upper(), "--all")
+        self.assertEqual((code, report["instances"][lettered]["already_written"]), (0, 3))
+        self.assertEqual(self.calls("--no-wait"), 3)
+        _, status = run_main(["status", "--run", self.run_dir])
+        self.assertEqual(list(status["instances"]), [lettered])
+
+    def test_a_log_line_cut_short_does_not_take_the_next_row_with_it(self) -> None:
+        # A run stopped mid-append leaves a last line with no end; the next row appended starts a line of its own, so
+        # a chunk marked stored after a check is not sent again by --resend-unknown.
+        chunk = ingest.read_jsonl(Path(self.run_dir, "manifest.jsonl"))[0]
+        row = {"at": "then", "instance": INSTANCE, "chunk": chunk["id"], "hash": chunk["hash"], "status": "sending"}
+        Path(self.run_dir, "state.jsonl").write_text(json.dumps(row) + '\n{"at": "then", "instance": "')
+        code, marked = run_main(["write", "--run", self.run_dir, "--instance", INSTANCE, "--chunks", chunk["id"],
+                                 "--mark-stored"])
+        self.assertEqual((code, len(marked["marked_stored"])), (0, 1))
+        code, report = self.write("--chunks", chunk["id"], "--resend-unknown")
+        self.assertEqual((code, report["instances"][INSTANCE]["already_written"]), (0, 1))
+        self.assertEqual(self.calls("--no-wait"), 0)
+
+    def test_force_sends_a_refused_chunk_again(self) -> None:
+        chunk = self.first_chunk()
+        self.mode("refused")
+        self.write("--chunks", chunk)
+        self.mode("ok")
+        code, report = self.write("--chunks", chunk, "--force")
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
+        self.assertEqual(self.calls("--no-wait"), 2)
+
+    def test_force_does_not_lift_the_repeated_path_hold(self) -> None:
+        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n")
+        run_main(["prepare", "--run", self.run_dir])
+        code, report = self.write("--all", "--force")
+        self.assertEqual((code, report["instances"][INSTANCE]["held_repeated_path"]), (1, 1))
+        self.assertEqual(self.calls("--no-wait"), 2)
+
+    def test_a_resend_stopped_by_the_quota_leaves_the_refusal_held(self) -> None:
+        chunk = self.first_chunk()
+        self.mode("refused")
+        self.write("--chunks", chunk)
+        self.mode("quota_after:1")
+        code, report = self.write("--chunks", chunk, "--resend-refused")
+        self.assertEqual(code, 3)
+        self.assertIn("quota", report["stopped"])
+        self.mode("ok")
+        code, report = self.write("--chunks", chunk)
+        self.assertEqual((code, report["instances"][INSTANCE]["refused"]), (1, 1))
+        self.assertEqual(self.calls("--no-wait"), 2)
 
     def test_a_second_writer_on_the_same_run_is_refused(self) -> None:
         lock = Path(self.run_dir, "run.lock")
