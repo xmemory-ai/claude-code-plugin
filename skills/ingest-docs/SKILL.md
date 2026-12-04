@@ -204,8 +204,10 @@ Source: <url>
 
 Report pages loaded, pages that failed (and why — a JavaScript-rendered or signed-in page cannot
 be fetched), the chunk count and sizes. On Windows, a chunk listed under `too_long_for_windows`
-cannot be passed to the CLI: shorten that section in the source before writing. Leave `--max-chars` alone unless the pilot gives a
-reason.
+cannot be passed to the CLI: shorten that section in the source before writing. Report
+`pages_repeating_a_heading_path` too, with a few of its `repeated_heading_paths`: the pages that use
+one heading path for more than one section, which the keys below must allow for. Leave
+`--max-chars` alone unless the pilot gives a reason.
 
 ## 4. Question analysis
 
@@ -270,10 +272,9 @@ A primary key is a **unique constraint**: two mentions with the same key values 
   - `source_url`: the chunk's `Source:` line, as written;
   - `section`: the section the thing sits in, as the chunk names it: the nearest heading above it
     in the chunk's text, written out whole (each heading there carries its full path,
-    `API > Limits > Mobile > Examples`, and a path the page repeats carries a number,
-    `Limits > Examples (2)`); for text before the chunk's first heading, the chunk's `Section:`
-    line without any `(part … of …)` note; the page title when the chunk shows neither. A
-    heading's own title is not enough: two sections of one page often share one
+    `API > Limits > Mobile > Examples`); for text before the chunk's first heading, the chunk's
+    `Section:` line without any `(part … of …)` note; the page title when the chunk shows
+    neither. A heading's own title is not enough: two sections of one page often share one
     (`Mobile > Examples` and `Desktop > Examples`).
 
   This key suits only a type that one section introduces at most once. When a section can
@@ -281,6 +282,15 @@ A primary key is a **unique constraint**: two mentions with the same key values 
   that tells them apart, such as the thing's name (`[source_url, section, name]`). Records keyed
   this way stay separate per section, so a thing described in several sections may appear more
   than once.
+
+  A page can also use one heading path for two sections (two `Limits > Examples`). Each such
+  heading carries the line `(This heading path appears more than once on this page.)` in the
+  chunk, and `prepare` reports those pages. The path cannot tell such sections apart, and neither
+  can their order on the page, which changes when the page does. Where the corpus repeats a path,
+  key any type keyed on its section on a value its records state as well, such as the thing's
+  name (`[source_url, section, name]`), marked `required: true`. A record that states no such
+  value is refused, with a fix line in the write's result: that section's thing is left out
+  rather than stored under another section's key.
 - **Settle keys in the pilot.** A key can never be removed later, and changing one needs the
   stored records to be distinct under the new key — `xmemcli schema dry-run` says whether they
   are. A documentation corpus mentions the same things in many sections, so the pilot is the

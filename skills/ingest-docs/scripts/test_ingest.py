@@ -301,12 +301,33 @@ class ChunkingTests(unittest.TestCase):
                     found[limit] = section_of(text, f"limit is {limit} per second", title)
         self.assertEqual(found, {5: "API > Limits > Mobile > Examples", 9: "API > Limits > Desktop > Examples"})
 
-    def test_two_sibling_sections_with_one_heading_are_told_apart(self) -> None:
-        markdown = "# Install\n\n## Limits\n\n### Examples\n\nThe limit is 5.\n\n### Examples\n\nThe limit is 9.\n"
+    def test_a_repeated_heading_path_is_marked_and_never_numbered(self) -> None:
+        markdown = ("# Install\n\n## Limits\n\n### Examples\n\nThe limit is 5.\n\n### Examples\n\nThe limit is 9.\n\n"
+                    "### Errors\n\nnone\n")
         title, chunks = ingest.chunk_page(markdown, "", 6000)
         text = ingest.render_chunk(title, chunks[0][0], "https://docs.example/install", chunks[0][1])
         self.assertEqual(section_of(text, "The limit is 5.", title), "Limits > Examples")
-        self.assertEqual(section_of(text, "The limit is 9.", title), "Limits > Examples (2)")
+        self.assertEqual(section_of(text, "The limit is 9.", title), "Limits > Examples")
+        self.assertEqual(text.count(f"### Limits > Examples\n\n{ingest.REPEATED_PATH_NOTE}\n"), 2)
+        self.assertNotIn(ingest.REPEATED_PATH_NOTE, text.split("### Limits > Errors", 1)[1])
+        self.assertNotIn("(2)", text)
+
+    def test_a_section_keeps_its_key_text_when_a_section_of_the_same_name_is_inserted_above(self) -> None:
+        # A refresh after the page gained a third `Limits` must give every earlier section the key text it had.
+        before = "# Guide\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n"
+        after = "# Guide\n\n## Limits\n\nThe limit is 7.\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n"
+
+        def key(markdown: str, marker: str, size: int) -> str:
+            title, chunks = ingest.chunk_page(markdown, "", size)
+            for label, body in chunks:
+                text = ingest.render_chunk(title, label, "https://docs.example/guide", body)
+                if marker in text:
+                    return section_of(text, marker, title)
+            raise AssertionError(marker)
+
+        for size in (500, 6000):
+            for marker in ("The limit is 5.", "The limit is 9."):
+                self.assertEqual(key(before, marker, size), key(after, marker, size), (marker, size))
 
     def test_headings_that_differ_in_case_or_punctuation_alone_are_told_apart(self) -> None:
         markdown = "# Guide\n\n## Rate limits\n\nfirst\n\n## rate-limits:\n\nsecond\n\n## Rate limits (2)\n\nthird\n"
@@ -315,16 +336,23 @@ class ChunkingTests(unittest.TestCase):
         sections = [section_of(text, word, title) for word in ("first", "second", "third")]
         folded = [ingest.folded_heading(section) for section in sections]
         self.assertEqual(len(set(folded)), 3, sections)
+        self.assertNotIn(ingest.REPEATED_PATH_NOTE, text)
 
-    def test_a_heading_named_like_the_page_is_told_apart_from_the_text_before_any_heading(self) -> None:
+    def test_a_heading_named_like_the_page_is_marked_with_the_text_before_any_heading(self) -> None:
         markdown = "---\ntitle: Limits\n---\nIntro text.\n\n## Limits\n\nThe limit is 5.\n"
         title, chunks = ingest.chunk_page(markdown, "", 6000)
         text = ingest.render_chunk(title, chunks[0][0], "https://docs.example/limits", chunks[0][1])
         self.assertEqual(section_of(text, "Intro text.", title), "Limits")
-        self.assertEqual(section_of(text, "The limit is 5.", title), "Limits (2)")
+        self.assertEqual(section_of(text, "The limit is 5.", title), "Limits")
+        self.assertEqual(text.count(ingest.REPEATED_PATH_NOTE), 2)
+        self.assertLess(text.index(ingest.REPEATED_PATH_NOTE), text.index("Intro text."))
+        # With no text before the first heading, nothing sits under the page title alone: no repeat.
+        title, chunks = ingest.chunk_page("---\ntitle: Limits\n---\n## Limits\n\nThe limit is 5.\n", "", 6000)
+        self.assertNotIn(ingest.REPEATED_PATH_NOTE, chunks[0][1])
 
-    def test_a_section_key_is_unique_on_a_page_however_it_is_chunked(self) -> None:
-        # Every block's section, read from the write that carries it, names one section of the page only.
+    def test_every_block_keeps_its_own_heading_path_however_the_page_is_chunked(self) -> None:
+        # Every block's section, read from the write that carries it, is its own heading path, never numbered, and
+        # every heading line of a repeated path carries the note.
         filler = "word " * 200
         markdown = "# Docs\n\nmarker-intro before any heading.\n\n" + "".join(
             f"## Part {p}\n\n" + "".join(f"### Examples\n\n{filler}marker-{p}-{e}\n\n" for e in range(3))
@@ -342,7 +370,13 @@ class ChunkingTests(unittest.TestCase):
                         if f"marker-{p}-{e}" in text:
                             seen[(p, e)] = ingest.folded_heading(section_of(text, f"marker-{p}-{e}", title))
             self.assertEqual(len(seen), 10, size)
-            self.assertEqual(len(set(seen.values())), 10, (size, seen))
+            self.assertEqual(seen["intro"], ingest.folded_heading("Docs"), size)
+            for p in range(3):
+                for e in range(3):
+                    self.assertEqual(seen[(p, e)], ingest.folded_heading(f"Part {p} > Examples"), (size, p, e))
+            for label, body in chunks:
+                for line_at in [m.end() for m in re.finditer(r"^### Part \d > Examples\n", body, re.M)]:
+                    self.assertTrue(body[line_at:].startswith(f"\n{ingest.REPEATED_PATH_NOTE}\n"), (size, label))
             self.assertEqual(seen["intro"], ingest.folded_heading("Docs"), size)
 
     def test_text_before_the_first_heading_keeps_the_page_title_whatever_is_packed_after_it(self) -> None:
@@ -378,13 +412,20 @@ class ChunkingTests(unittest.TestCase):
         text = ingest.render_chunk(title, chunks[0][0], "https://docs.example/api", chunks[0][1])
         self.assertEqual(section_of(text, "The limit is 5", title), "`GET /projects/<project-id>`")
 
-    def test_sections_the_service_matches_as_one_key_are_told_apart(self) -> None:
+    def test_sections_the_service_matches_as_one_key_are_marked_as_repeated(self) -> None:
         # The service folds a key as lower(trim(unaccent(...))): Lodz and Łódź are one key to it, Café and CAFE too.
-        markdown = "# Cities\n\n## Lodz\n\nfirst\n\n## Łódź\n\nsecond\n\n## Café\n\nthird\n\n## CAFE\n\nfourth\n"
-        title, chunks = ingest.chunk_page(markdown, "", 6000)
+        # Each keeps its own text, never a number, and each carries the note; Rome, folded alike with nothing, does not.
+        markdown = ("# Cities\n\n## Lodz\n\nfirst\n\n## Łódź\n\nsecond\n\n## Café\n\nthird\n\n## CAFE\n\nfourth\n\n"
+                    "## Rome\n\nfifth\n")
+        repeated: list[str] = []
+        title, chunks = ingest.chunk_page(markdown, "", 6000, repeated=repeated)
         text = ingest.render_chunk(title, chunks[0][0], "https://docs.example/cities", chunks[0][1])
-        sections = [section_of(text, word, title) for word in ("first", "second", "third", "fourth")]
-        self.assertEqual(len({ingest.folded_heading(s) for s in sections}), 4, sections)
+        sections = [section_of(text, word, title) for word in ("first", "second", "third", "fourth", "fifth")]
+        self.assertEqual(sections, ["Lodz", "Łódź", "Café", "CAFE", "Rome"])
+        for heading in ("Lodz", "Łódź", "Café", "CAFE"):
+            self.assertIn(f"## {heading}\n\n{ingest.REPEATED_PATH_NOTE}\n", text)
+        self.assertNotIn(f"## Rome\n\n{ingest.REPEATED_PATH_NOTE}", text)
+        self.assertEqual(repeated, ["Lodz", "Café"])
         self.assertEqual(ingest.folded_heading("Łódź"), ingest.folded_heading(" LODZ "))
         self.assertNotEqual(ingest.folded_heading("rate-limits"), ingest.folded_heading("rate limits"))
 
@@ -415,6 +456,19 @@ class ChunkingTests(unittest.TestCase):
             code, prepared = run_main(["prepare", "--run", run_dir, "--max-chars", "12000"])
             self.assertEqual(code, 0)
             self.assertEqual(len(prepared["too_long_for_windows"]), 1)
+
+    def test_prepare_reports_the_pages_that_repeat_a_heading_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            docs = Path(tmp, "docs")
+            docs.mkdir()
+            (docs / "a.md").write_text("# A\n\n## Limits\n\nfive\n\n## limits\n\nnine\n\n## Errors\n\nnone\n")
+            (docs / "b.md").write_text("# B\n\n## One\n\nx\n\n## Two\n\ny\n")
+            run_dir = os.path.join(tmp, "run")
+            run_main(["discover", str(docs), "--run", run_dir])
+            code, prepared = run_main(["prepare", "--run", run_dir])
+            self.assertEqual(code, 0)
+            self.assertEqual(prepared["pages_repeating_a_heading_path"], 1)
+            self.assertEqual([row["paths"] for row in prepared["repeated_heading_paths"]], [["Limits"]])
 
     def test_only_a_code_block_past_the_hard_limit_is_cut(self) -> None:
         code = "```\n" + "\n".join(f"line {i:05d} " + "x" * 40 for i in range(600)) + "\n```"

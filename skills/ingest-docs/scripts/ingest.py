@@ -1277,13 +1277,20 @@ def folded_heading(text: str) -> str:
     return text.translate(UNACCENT).strip(" ").lower()
 
 
-def qualify_headings(blocks: list[Block], title: str) -> None:
+# Written under each heading whose full path the page uses more than once, and before the text that sits under the page
+# title alone when a heading repeats that title: the path does not tell those sections apart.
+REPEATED_PATH_NOTE = "(This heading path appears more than once on this page.)"
+
+
+def qualify_headings(blocks: list[Block], title: str) -> list[str]:
     """Give every heading its whole path, in each heading's own text, and every block the headings above it, so a
-    write's text names the full path of each section it holds, however the page is chunked. A path the page has already
-    used (the page title included, the section of text before any heading), compared as `folded_heading` reads it,
-    takes the first free ` (n)` on its last heading, so each section's path is one key on the page."""
+    write's text names the full path of each section it holds, however the page is chunked. A path the page uses more
+    than once, compared as `folded_heading` reads it (the page title counts once when text sits before the first
+    heading), keeps its own text and is never numbered, since a number moves when the page changes; each of its
+    headings, and that text, carries REPEATED_PATH_NOTE instead. Returns the repeated paths as the page first writes
+    them."""
     stack: list[tuple[int, str]] = []
-    used = {folded_heading(title)} if title else set()
+    headings: list[tuple[Block, str]] = []
     for block in blocks:
         if block.kind != "heading":
             block.chain = tuple(name for _, name in stack)
@@ -1292,23 +1299,31 @@ def qualify_headings(blocks: list[Block], title: str) -> None:
             stack.pop()
         parents = [name for _, name in stack]
         own = block.source or block.title
-        name, n = own, 1
-        while folded_heading(" > ".join([*parents, name])) in used:
-            n += 1
-            name = f"{own} ({n})"
-        used.add(folded_heading(" > ".join([*parents, name])))
-        if n > 1:
-            block.title = f"{block.title} ({n})"
-        block.source, block.chain = name, tuple(parents)
-        block.text = f"{'#' * block.level} {' > '.join([*parents, name])}"
-        stack.append((block.level, name))
+        block.source, block.chain = own, tuple(parents)
+        headings.append((block, " > ".join([*parents, own])))
+        stack.append((block.level, own))
+    intro = bool(blocks) and blocks[0].kind != "heading" and bool(title)
+    counts: dict[str, int] = {}
+    for key in [folded_heading(path) for _, path in headings] + ([folded_heading(title)] if intro else []):
+        counts[key] = counts.get(key, 0) + 1
+    repeated: dict[str, str] = {}
+    if intro and counts[folded_heading(title)] > 1:
+        repeated[folded_heading(title)] = title
+        blocks.insert(0, Block("text", REPEATED_PATH_NOTE))
+    for block, path in headings:
+        block.text = f"{'#' * block.level} {path}"
+        if counts[folded_heading(path)] > 1:
+            block.text += f"\n\n{REPEATED_PATH_NOTE}"
+            repeated.setdefault(folded_heading(path), path)
+    return list(repeated.values())
 
 
 def chunk_page(
-    markdown: str, title_hint: str, max_chars: int, fallback_title: str = ""
+    markdown: str, title_hint: str, max_chars: int, fallback_title: str = "", repeated: list[str] | None = None
 ) -> tuple[str, list[tuple[str, str]]]:
     """Return the page title and its chunks as (section label, body). ``fallback_title`` is the title a page with
-    none of its own is given, so a heading named like it is told apart from the text before any heading."""
+    none of its own is given, which the text before any heading sits under. The heading paths the page repeats
+    (`qualify_headings`) are added to ``repeated`` when one is given."""
     text, front_title = normalise(markdown)
     blocks = parse_blocks(text)
     title = ""
@@ -1320,7 +1335,9 @@ def chunk_page(
     title = title or title_hint or front_title
     if not blocks:
         return title, []
-    qualify_headings(blocks, title or fallback_title)
+    repeats = qualify_headings(blocks, title or fallback_title)
+    if repeated is not None:
+        repeated.extend(repeats)
     if blocks_length(blocks) <= max_chars:
         return title, [("", join_blocks(blocks))]
     chunks = []
@@ -1418,13 +1435,19 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
     manifest: list[dict[str, Any]] = []
     used_ids: set[str] = set()
     too_long: list[str] = []
+    repeated_pages: list[dict[str, Any]] = []
     empty_pages = 0
     for page in scoped:
         if page["key"] not in bodies:
             continue
         markdown, html_title = bodies[page["key"]]
-        title, sections = chunk_page(markdown, page.get("title") or html_title, max_chars, fallback_title(page["url"]))
+        repeats: list[str] = []
+        title, sections = chunk_page(
+            markdown, page.get("title") or html_title, max_chars, fallback_title(page["url"]), repeats
+        )
         title = title or html_title or fallback_title(page["url"])
+        if repeats:
+            repeated_pages.append({"url": page["url"], "paths": repeats[:10], "more_paths": max(0, len(repeats) - 10)})
         if not sections:
             empty_pages += 1
             continue
@@ -1475,6 +1498,10 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
         },
         "oversize_chunks": [row["id"] for row in manifest if row["oversize"]][:20],
         "too_long_for_windows": too_long[:20],
+        # Pages that use one heading path for more than one section: a type keyed on its section needs a value its
+        # records state there (SKILL.md, "Keys: settle them in the pilot").
+        "pages_repeating_a_heading_path": len(repeated_pages),
+        "repeated_heading_paths": repeated_pages[:20],
         "max_chars": max_chars,
         "manifest": str(run.manifest),
     })
