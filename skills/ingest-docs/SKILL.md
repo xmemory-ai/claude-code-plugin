@@ -60,7 +60,7 @@ unless it is already there: a local ignore that is never committed, so nothing a
 | `discover SOURCE... --run DIR` | Lists the pages a source offers, grouped; sends nothing to xmemory |
 | `prepare --run DIR` | Fetches the pages in scope, converts them to Markdown, splits them into chunks, writes `manifest.jsonl` |
 | `sample --run DIR --questions FILE` | Picks the chunks that best match each question |
-| `write --run DIR --instance ID... (--chunks IDS \| --all) [--sync]` | Writes chunks to every listed instance through xmemcli; `--sync` waits for each write and reports what it stored (the pilot, and any rewrite you want to inspect); `--force`, `--resend-unknown`, `--resend-refused`, `--repeated-paths-keyed` and `--mark-stored` are explained where they are used |
+| `write --run DIR --instance ID... (--chunks IDS \| --all) [--sync]` | Writes chunks to every listed instance through xmemcli; `--sync` waits for each write and reports what it stored (the pilot, and any rewrite you want to inspect); `--force`, `--resend-unknown`, `--resend-refused`, `--repeated-paths-keyed`, `--shared-sources-keyed` and `--mark-stored` are explained where they are used |
 | `status --run DIR` | What has been written, per instance |
 | `ask --run DIR --instance ID... --questions FILE` | Runs the questions through `xmemcli read` |
 
@@ -283,7 +283,9 @@ A primary key is a **unique constraint**: two mentions with the same key values 
     only in case, accents or other signs xmemory reads alike, `/API` and `/api` or `/rate–limits`
     and `/rate-limits`, read as one to xmemory: `prepare` lists them under `shared_sources` and
     `write` holds their chunks under `held_shared_source`, below; so are pages whose sources
-    differ in punctuation alone, `/v1.10` and `/v11.0`, which xmemory may tell apart; if two are
+    differ in punctuation alone, `/v1.10` and `/v11.0`, which xmemory may tell apart, and a page
+    whose source reads as one the run wrote before, though that page failed to load or left the
+    scope since; if two are
     one page, leave all but one out with `--exclude =URL`, its exact URL, and prepare again,
     repeating the run's earlier excludes with it, since a new `--exclude` replaces them; if they
     are different pages, key every type keyed on the source, a page record keyed on its URL
@@ -298,7 +300,8 @@ A primary key is a **unique constraint**: two mentions with the same key values 
     `Section path:` line counts only when it stands on a line of its own and a blank line or the
     line `(This heading path appears more than once on this page.)` follows it, as every line the
     chunk writes does; one inside a code block, a quote, a list or a table, or in a heading's own
-    text, is the page's text, never the section.
+    text, is the page's text, never the section. A heading inside a list item or a quote opens no
+    path of its own, so its section's path counts as repeated (below).
     A heading's own title is not enough: two sections of one page often share one
     (`Mobile > Examples` and `Desktop > Examples`).
 
