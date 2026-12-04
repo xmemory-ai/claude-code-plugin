@@ -200,9 +200,10 @@ written in batches. Nothing is created or written without your go-ahead.
 The heavy lifting is a bundled script, `skills/ingest-docs/scripts/ingest.py`: it fetches the
 pages, splits them by section into chunks that name their page and source, writes them through
 `xmemcli`, and keeps a log so a rerun skips what already landed and a changed section is written
-again. It runs with `uv`, which installs its pinned HTML parser libraries (BeautifulSoup, lxml and
-markdownify, locked with hashes in `ingest.py.lock`) on first use; without `uv`, plain Python 3.9
-or newer handles Markdown sources. `xmemcli` 2.0.0 or newer must be installed and
+again. It runs with `uv`, which installs its pinned parser libraries (markdown-it-py for Markdown;
+BeautifulSoup, lxml and markdownify for HTML; all locked with hashes in `ingest.py.lock`) on first
+use; without `uv`, plain Python 3.9 or newer handles Markdown sources once markdown-it-py is
+installed for it. `xmemcli` 2.0.0 or newer must be installed and
 signed in, or given a key through `XMEM_API_KEY`. Each run keeps its files in a run directory (`xmemory-ingest/<name>` by default)
 under the working directory.
 

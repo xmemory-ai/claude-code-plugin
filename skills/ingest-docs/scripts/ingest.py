@@ -4,6 +4,7 @@
 # dependencies = [
 #     "beautifulsoup4>=4.12,<5",
 #     "lxml>=5,<7",
+#     "markdown-it-py>=3,<5",
 #     "markdownify>=0.13,<2",
 # ]
 # ///
@@ -14,8 +15,9 @@ bulk work instead: it finds the pages a source offers, normalises them to Markdo
 into section-sized chunks that carry their page, section and source URL, and writes those chunks
 to xmemory instances through ``xmemcli`` - resumably, so a rerun skips what already landed.
 
-Python 3.9+. Markdown sources need nothing beyond the standard library; HTML pages are parsed by
-the locked dependencies declared at the top of this file, which ``uv run`` installs on first use.
+Python 3.9+. Markdown is read by markdown-it-py, a pure-Python CommonMark parser, and HTML pages by
+the other locked dependencies declared at the top of this file; ``uv run`` installs them on first
+use, and without uv, Markdown sources need only markdown-it-py installed.
 Every call to xmemory goes through ``xmemcli``, so the credential stays with the CLI and never
 passes through this script.
 
@@ -36,7 +38,6 @@ import concurrent.futures
 import functools
 import hashlib
 import html
-import importlib.util
 import http.client
 import json
 import math
@@ -55,10 +56,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 MAX_CHARS_DEFAULT = 6000
 # A single code block is never split below this multiple of --max-chars.
@@ -849,13 +850,6 @@ def cmd_discover(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------------------------
 
 FENCE_OPEN = re.compile(r"^\s*(`{3,}|~{3,})")
-# A closing run of #s only counts after whitespace, so "## Using C#" keeps its "#".
-HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
-TABLE_LINE = re.compile(r"^\s*\|")
-# A Setext heading's underline: `===` makes the paragraph line above it a level-1 heading, `---` a level-2 one.
-SETEXT_UNDERLINE = re.compile(r"^ {0,3}(=+|-{2,})[ \t]*$")
-LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s")
-INDENTED_CODE = re.compile(r"^(?: {4}|\t)")
 TABLE_SEPARATOR = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
 # MDX module lines: `import X from "pkg"`, `import "pkg"`, `export const ...`. The quotes keep an
 # ordinary sentence that starts with "import ... from" out of it.
@@ -867,22 +861,22 @@ MDX_IMPORT = re.compile(
 @dataclass
 class Block:
     kind: str  # heading | fence | table | text
-    text: str
+    text: str  # as the page writes it; a heading's line or lines are followed by its path (`assign_paths`)
     level: int = 0
     title: str = ""
     # A heading's text as the page writes it, anchors and invisible marks aside: what its section is named by.
     source: str = ""
-    # The source texts of the headings this block sits under, outermost first (`qualify_headings`).
-    chain: tuple[str, ...] = ()
-    # The page's first H1 when something comes before it: its line stays, keyed on the page title (`chunk_page`).
-    title_of_page: bool = False
+    # The heading path in force for this block, outermost first, every heading of the page counted and a heading's own
+    # text last (`assign_paths`): the section the block belongs to.
+    path: tuple[str, ...] = ()
 
 
 def source_heading(raw: str) -> str:
-    """A heading's text as written, so inline code and the like (`` `GET /projects/<project-id>` ``) stay whole; only
-    a trailing anchor (`{#id}`), a pilcrow and invisible marks go."""
-    text = re.sub(r"\{#[^}]*\}\s*$", "", re.sub(r"\s*\u00b6\s*$", "", INVISIBLE.sub("", raw)))
-    return re.sub(r"\s+", " ", text).strip()
+    """A heading's text as written, so inline code and the like (`` `GET /projects/<project-id>` ``) stay whole, inner
+    spaces included; only a trailing anchor (`{#id}`), a pilcrow and invisible marks go, and the lines of a heading
+    written over several are joined by a space."""
+    text = " ".join(line.strip() for line in INVISIBLE.sub("", raw).split("\n"))
+    return re.sub(r"\{#[^}]*\}\s*$", "", re.sub(r"\s*\u00b6\s*$", "", text)).strip()
 
 
 def clean_heading(raw: str) -> str:
@@ -893,74 +887,58 @@ def clean_heading(raw: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+@functools.lru_cache(maxsize=1)
+def markdown_parser() -> Any:
+    """CommonMark with GitHub's tables (markdown-it-py, a locked dependency `uv run` installs)."""
+    try:
+        from markdown_it import MarkdownIt
+    except ImportError as exc:
+        raise RuntimeError("Markdown pages need the script's parser library: run the script with `uv run`") from exc
+    return MarkdownIt("commonmark").enable("table")
+
+
+# The kind of block each top-level CommonMark block is to chunking; any other (a paragraph, list, quote, rule, indented
+# code or HTML) is text.
+BLOCK_KINDS = {"heading_open": "heading", "fence": "fence", "table_open": "table"}
+
+
 def parse_blocks(markdown: str) -> list[Block]:
-    """Split Markdown into headings, fenced code, tables and text runs, fence-aware."""
+    """Split Markdown into its top-level blocks as CommonMark reads them: headings (ATX and Setext), fenced code,
+    tables and text. Each block is its source lines as the page writes them, so nothing a block holds is rewritten or
+    dropped; a line no block takes (a link reference definition) stays as text where it stands."""
     lines = markdown.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    tokens = markdown_parser().parse("\n".join(lines))
     blocks: list[Block] = []
-    paragraph: list[str] = []
 
-    def flush() -> None:
-        if paragraph:
-            text = "\n".join(paragraph).strip("\n")
-            if text.strip():
-                blocks.append(Block("text", text))
-            paragraph.clear()
+    def text_lines(start: int, end: int) -> None:
+        run: list[str] = []
+        for line in [*lines[start:end], ""]:
+            if line.strip():
+                run.append(line)
+            elif run:
+                blocks.append(Block("text", "\n".join(run)))
+                run = []
 
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        fence = FENCE_OPEN.match(line)
-        if fence:
-            flush()
-            marker = fence.group(1)
-            closing = re.compile(r"^\s*" + re.escape(marker[0]) + "{" + str(len(marker)) + r",}\s*$")
-            j = i + 1
-            while j < len(lines) and not closing.match(lines[j]):
-                j += 1
-            blocks.append(Block("fence", "\n".join(lines[i : j + 1])))
-            i = j + 1
+    taken = 0
+    for i, token in enumerate(tokens):
+        if token.level != 0 or token.nesting == -1 or token.map is None:
             continue
-        heading = HEADING.match(line)
-        if heading:
-            flush()
-            blocks.append(Block("heading", line.strip(), len(heading.group(1)), clean_heading(heading.group(2)),
-                                source_heading(heading.group(2))))
-            i += 1
+        start, end = token.map
+        text_lines(taken, start)
+        taken = max(taken, end)
+        source = lines[start:end]
+        while source and not source[-1].strip():
+            source.pop()
+        if not source:
             continue
-        if "|" in line and i + 1 < len(lines) and "|" in lines[i + 1] and TABLE_SEPARATOR.match(lines[i + 1]):
-            flush()
-            j = i
-            while j < len(lines) and lines[j].strip() and "|" in lines[j]:
-                j += 1
-            blocks.append(Block("table", "\n".join(lines[i:j])))
-            i = j
-            continue
-        if TABLE_LINE.match(line):
-            flush()
-            j = i
-            while j < len(lines) and TABLE_LINE.match(lines[j]):
-                j += 1
-            blocks.append(Block("table", "\n".join(lines[i:j])))
-            i = j
-            continue
-        setext = SETEXT_UNDERLINE.match(line) if paragraph else None
-        # Only paragraph text takes an underline: a run that starts as indented code, or holds a list item, does not.
-        if setext and not INDENTED_CODE.match(paragraph[0]) and not any(LIST_ITEM.match(p) for p in paragraph):
-            # A Setext heading: the paragraph above the underline is its title, so a raw Markdown page that marks its
-            # sections this way keys them apart as an ATX one does.
-            title = " ".join(p.strip() for p in paragraph)
-            paragraph.clear()
-            level = 1 if setext.group(1).startswith("=") else 2
-            heading_line = f"{'#' * level} {title}"
-            blocks.append(Block("heading", heading_line, level, clean_heading(title), source_heading(title)))
-            i += 1
-            continue
-        if not line.strip():
-            flush()
+        kind = BLOCK_KINDS.get(token.type, "text")
+        if kind == "heading":
+            inline = tokens[i + 1].content
+            blocks.append(Block("heading", "\n".join(source), int(token.tag[1:]), clean_heading(inline),
+                                source_heading(inline)))
         else:
-            paragraph.append(line)
-        i += 1
-    flush()
+            blocks.append(Block(kind, "\n".join(source)))
+    text_lines(taken, len(lines))
     return blocks
 
 
@@ -1018,7 +996,7 @@ class Unit:
     path: list[str]
     blocks: list[Block]
     part: tuple[int, int] | None = None
-    # For a part after the first, the headings its first block sits under, outermost first (`split_unit`).
+    # For a part of a split section, the heading path of the block it starts with (`split_unit`).
     trail: list[str] | None = None
 
     @property
@@ -1052,7 +1030,8 @@ def expand_oversize(blocks: list[Block], max_chars: int) -> list[Block]:
 
     A table is cut between rows with its header repeated. A code block stays whole up to
     HARD_MAX_FACTOR x max_chars and is cut between lines beyond that. A single row or line longer
-    than that is cut mid-line: the last resort that keeps every write a sendable size.
+    than that is cut mid-line: the last resort that keeps every write a sendable size. Each piece
+    keeps the heading path of the block it was cut from.
     """
     hard_max = max_chars * HARD_MAX_FACTOR
     out: list[Block] = []
@@ -1068,11 +1047,11 @@ def expand_oversize(blocks: list[Block], max_chars: int) -> list[Block]:
             piece: list[str] = []
             for row in body:
                 if piece and len("\n".join(header + piece + [row])) > max_chars:
-                    out.append(Block("table", "\n".join(header + piece)))
+                    out.append(replace(block, text="\n".join(header + piece)))
                     piece = []
                 piece.append(row)
             if piece or not body:
-                out.append(Block("table", "\n".join(header + piece)))
+                out.append(replace(block, text="\n".join(header + piece)))
         elif block.kind == "fence":
             if len(block.text) <= hard_max:
                 out.append(block)
@@ -1085,12 +1064,12 @@ def expand_oversize(blocks: list[Block], max_chars: int) -> list[Block]:
             piece = []
             for code_line in inner:
                 if piece and len("\n".join([opener] + piece + [code_line, closer])) > hard_max:
-                    out.append(Block("fence", "\n".join([opener] + piece + [closer])))
+                    out.append(replace(block, text="\n".join([opener] + piece + [closer])))
                     piece = []
                 piece.append(code_line)
-            out.append(Block("fence", "\n".join([opener] + piece + [closer])))
+            out.append(replace(block, text="\n".join([opener] + piece + [closer])))
         elif block.kind == "text":
-            out.extend(Block("text", t) for t in split_text(block.text, max_chars))
+            out.extend(replace(block, text=t) for t in split_text(block.text, max_chars))
         else:
             out.append(block)
     return out
@@ -1139,22 +1118,20 @@ def pack_blocks(blocks: list[Block], max_chars: int) -> list[list[Block]]:
 
 
 def page_units(blocks: list[Block], max_chars: int) -> list[Unit]:
-    levels = sorted({b.level for b in blocks if b.kind == "heading"})
-    if not levels:
-        return split_unit(Unit([], blocks), max_chars)
-    top = levels[0]
-    below = [lv for lv in levels if lv > top]
-    units: list[Unit] = []
-    for head, section in split_on(blocks, top):
-        path = [head.source or head.title] if head is not None and not head.title_of_page else []
+    """The page's sections as units: a section that fits is one, one that does not is split at the next heading level
+    below it, and one with no heading below it is cut into parts (`split_unit`)."""
+
+    def units_of(section: list[Block], path: list[str], levels: list[int]) -> list[Unit]:
         unit = Unit(path, section)
-        if unit.length <= max_chars or not below:
-            units.extend(split_unit(unit, max_chars))
-            continue
-        for sub_head, sub_blocks in split_on(section, below[0]):
-            sub_path = (path + [sub_head.source or sub_head.title]
-                        if sub_head is not None and sub_head is not head and not sub_head.title_of_page else path)
-            units.extend(split_unit(Unit(sub_path, sub_blocks), max_chars))
+        if unit.length <= max_chars or not levels:
+            return split_unit(unit, max_chars)
+        return [
+            piece
+            for head, group in split_on(section, levels[0])
+            for piece in units_of(group, list(head.path) if head is not None else path, levels[1:])
+        ]
+
+    units = units_of(blocks, [], sorted({b.level for b in blocks if b.kind == "heading"}))
     # A section that is only its heading (its content all sits in subsections) rides along with
     # the next unit rather than becoming a chunk of its own.
     merged: list[Unit] = []
@@ -1181,19 +1158,8 @@ def split_unit(unit: Unit, max_chars: int) -> list[Unit]:
     parts = pack_blocks(unit.blocks, max_chars)
     if len(parts) == 1:
         return [Unit(unit.path, parts[0])]
-    # The headings in force where each part starts, followed through the parts in order: a heading sets them, and
-    # any other block, a piece of a split one included, leaves them as they are.
-    first = unit.blocks[0] if unit.blocks else None
-    running = list(first.chain) if first is not None and first.kind != "heading" else []
-    units = []
-    for i, part in enumerate(parts):
-        lead = part[0] if part else None
-        trail = list(lead.chain) if lead is not None and lead.kind == "heading" else list(running)
-        units.append(Unit(unit.path, part, (i + 1, len(parts)), trail))
-        for block in part:
-            if block.kind == "heading":
-                running = [*block.chain, block.source]
-    return units
+    # Each part's breadcrumb is the heading path of the block it starts with.
+    return [Unit(unit.path, part, (i + 1, len(parts)), list(part[0].path)) for i, part in enumerate(parts)]
 
 
 def section_label(units: list[Unit]) -> str:
@@ -1272,117 +1238,152 @@ def pack_units(units: list[Unit], max_chars: int) -> list[list[Unit]]:
     return groups
 
 
-def _unaccent_table() -> dict[int, str]:
-    """PostgreSQL's unaccent rules (pg_unaccent.py beside this script), loaded by path so `python -I` finds them."""
-    spec = importlib.util.spec_from_file_location("pg_unaccent", Path(__file__).with_name("pg_unaccent.py"))
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module.TABLE
+# A Latin letter Unicode decomposition leaves whole (with a stroke or a hook, a small capital, a ligature) is read as
+# the letters its name gives: `LATIN SMALL LETTER L WITH STROKE` as `l`, `LATIN CAPITAL LETTER AE` as `ae`.
+LATIN_LETTER = re.compile(
+    r"LATIN (?:SMALL |CAPITAL )?(?:LETTER|LIGATURE) (?:SMALL CAPITAL |CAPITAL |SMALL )?"
+    r"(?:(?:DOTLESS|TURNED|REVERSED|OPEN|SCRIPT|INSULAR|BROKEN|BARRED|CLOSED|LONG|SIDEWAYS|STRETCHED|TAILLESS|VOICED"
+    r"|MIDDLE-WELSH|VISIGOTHIC|DOUBLE|LENIS|FLATTENED) )*([A-Z]{1,2})(?= |$)"
+)
+# The letters and signs xmemory's key matching reads as other letters where neither decomposition nor the name says so
+# (`Þ` as `th`, `©` as `(C)`), from PostgreSQL's unaccent rules.
+MATCH_LETTERS = {
+    "©": "c", "®": "r", "Ð": "d", "Þ": "th", "ð": "d", "þ": "th", "ĸ": "q",
+    "Ŋ": "n", "ŋ": "n", "Ɖ": "d", "Ɩ": "i", "ɧ": "h", "ᴆ": "d", "ᵻ": "i",
+    "ᵾ": "u", "₠": "ce", "₢": "cr", "₣": "fr", "₤": "l", "₧": "pts", "₹": "rs",
+    "₺": "tl", "℗": "p", "℘": "p", "℞": "rx", "Ꝥ": "th", "ꝥ": "th",
+    "Ꝧ": "th", "ꝧ": "th", "ꝱ": "d", "ꝲ": "l", "ꝳ": "m", "ꝴ": "n", "ꝵ": "r",
+    "ꝶ": "r", "ꝷ": "t", "꟱": "s", "ꟲ": "c", "ꟳ": "f", "ꟴ": "q", "\U000107a5": "q",
+}
 
 
-UNACCENT = _unaccent_table()
+@functools.lru_cache(maxsize=None)
+def _match_letters(char: str) -> str:
+    """One character as `match_key` reads it: its letters and digits, casefolded, with no mark, space or punctuation."""
+    if char in MATCH_LETTERS:
+        return MATCH_LETTERS[char]
+    out: list[str] = []
+    for part in unicodedata.normalize("NFKD", char):
+        if unicodedata.combining(part):
+            continue  # dropped before casefolding, which would read a Greek iota subscript as a letter
+        named = LATIN_LETTER.match(unicodedata.name(part, ""))
+        for c in unicodedata.normalize("NFKD", (named.group(1) if named else part).casefold()):
+            category = unicodedata.category(c)
+            if category[0] == "N":
+                value = unicodedata.numeric(c, None)
+                out.append(str(int(value)) if value is not None and value == int(value) else c)
+            elif category[0] == "L" and category != "Lm" and not unicodedata.combining(c):
+                out.append(c)
+    return "".join(out)
 
 
-def folded_heading(text: str) -> str:
-    """A section name as xmemory's key matching reads it, `lower(trim(unaccent(name)))`: two names this folds alike
-    are one key to it (`Łódź` and `Lodz`, `Café` and `CAFE`), while punctuation and inner spaces still count."""
-    return text.translate(UNACCENT).strip(" ").lower()
+def match_key(text: str) -> str:
+    """A section name folded more loosely than xmemory's key matching ever reads one, `lower(trim(unaccent(name)))`:
+    case, accents and other marks, spacing and punctuation all count for nothing, and a letter counts as the letters
+    its name gives (`Łódź` reads `lodz`, `Timeout½` and `Timeout 1/2` both `timeout12`). Two names xmemory may match
+    as one key always fold alike here, whatever PostgreSQL release it runs; the price is that some names it tells
+    apart (`rate limits`, `rate-limits`) fold alike too."""
+    return "".join(_match_letters(char) for char in text)
 
 
-# Written under each heading whose full path the page uses more than once, and before the text that sits under the page
-# title alone when a heading repeats that title: the path does not tell those sections apart.
+# The line the chunker writes under every heading, and at the start of a part that begins inside a section: the
+# section's full heading path, which a heading line alone may not give.
+SECTION_PATH = "Section path: "
+# Written after the path line of each section whose path the page uses more than once, and before the text that sits
+# under the page title alone when a section's path is that title: the path does not tell those sections apart.
 REPEATED_PATH_NOTE = "(This heading path appears more than once on this page.)"
 
 
-def qualify_headings(blocks: list[Block], title: str) -> list[str]:
-    """Give every heading its whole path, in each heading's own text, and every block the headings above it, so a
-    write's text names the full path of each section it holds, however the page is chunked. A path the page uses more
-    than once, compared as `folded_heading` reads it (the page title counts once when text sits before the first
-    heading), keeps its own text and is never numbered, since a number moves when the page changes; each of its
-    headings, and that text, carries REPEATED_PATH_NOTE instead. Returns the repeated paths as the page first writes
-    them."""
+def assign_paths(blocks: list[Block], title: str) -> list[str]:
+    """Give every block the heading path in force for it, every heading of the page counted, H1s included, and write
+    each heading's path on a line of its own under it (SECTION_PATH), the heading line left as the page writes it: a
+    write's text names the full path of each section it holds, however the page is chunked, and a heading put above
+    or below a section leaves its path as it was. Text before the first heading sits under the page title.
+
+    A path the page uses for more than one section, compared by `match_key` (the text before the first heading counts
+    as one under the page title, unless an H1 the page is titled by follows it), keeps its own text and is never
+    numbered, since a number moves when the page changes; each such section, and that text, carries
+    REPEATED_PATH_NOTE instead. Returns the repeated paths as the page first writes them."""
     stack: list[tuple[int, str]] = []
-    headings: list[tuple[Block, str]] = []
+    headings: list[Block] = []
     for block in blocks:
-        if block.kind != "heading":
-            block.chain = tuple(name for _, name in stack)
-            continue
-        if block.title_of_page:
-            # The page's first H1: keyed on its own text, under no heading, and no heading's parent.
-            stack.clear()
-            block.source, block.chain = block.source or block.title, ()
-            headings.append((block, block.source))
-            continue
-        while stack and stack[-1][0] >= block.level:
-            stack.pop()
-        parents = [name for _, name in stack]
-        own = block.source or block.title
-        block.source, block.chain = own, tuple(parents)
-        headings.append((block, " > ".join([*parents, own])))
-        stack.append((block.level, own))
-    # Text before the first heading sits under the page title; with a first H1 of the same text it is one section,
-    # counted once.
+        if block.kind == "heading":
+            while stack and stack[-1][0] >= block.level:
+                stack.pop()
+            stack.append((block.level, block.source or block.title))
+            headings.append(block)
+        block.path = tuple(name for _, name in stack)
+    keys = [match_key(" > ".join(block.path)) for block in headings]
+    title_key = match_key(title)
     intro = bool(blocks) and blocks[0].kind != "heading" and bool(title)
-    counted_intro = intro and not any(b.title_of_page and folded_heading(b.source) == folded_heading(title)
-                                      for b in blocks)
     counts: dict[str, int] = {}
-    for key in [folded_heading(path) for _, path in headings] + ([folded_heading(title)] if counted_intro else []):
+    for key in keys:
         counts[key] = counts.get(key, 0) + 1
+    if intro and not any(block.level == 1 and key == title_key for block, key in zip(headings, keys)):
+        counts[title_key] = counts.get(title_key, 0) + 1
     repeated: dict[str, str] = {}
-    if intro and counts.get(folded_heading(title), 0) > 1:
-        repeated[folded_heading(title)] = title
+    if intro and counts.get(title_key, 0) > 1:
+        repeated[title_key] = title
         blocks.insert(0, Block("text", REPEATED_PATH_NOTE))
-    for block, path in headings:
-        block.text = f"{'#' * block.level} {path}"
-        if counts[folded_heading(path)] > 1:
-            block.text += f"\n\n{REPEATED_PATH_NOTE}"
-            repeated.setdefault(folded_heading(path), path)
+    for block, key in zip(headings, keys):
+        path = " > ".join(block.path)
+        block.text += f"\n\n{SECTION_PATH}{path}"
+        if counts[key] > 1:
+            block.text += f"\n{REPEATED_PATH_NOTE}"
+            repeated.setdefault(key, path)
     return list(repeated.values())
+
+
+class Chunk(NamedTuple):
+    label: str  # its `Section:` breadcrumb
+    body: str
+    # It holds a section whose heading path its page uses more than once (`assign_paths`): `write` holds such a chunk
+    # until the instance's keys are said to allow for that.
+    repeated: bool = False
 
 
 def chunk_page(
     markdown: str, title_hint: str, max_chars: int, fallback_title: str = "", repeated: list[str] | None = None
-) -> tuple[str, list[tuple[str, str]]]:
-    """Return the page title and its chunks as (section label, body). ``fallback_title`` is the title a page with
-    none of its own is given, which the text before any heading sits under. The heading paths the page repeats
-    (`qualify_headings`) are added to ``repeated`` when one is given."""
+) -> tuple[str, list[Chunk]]:
+    """Return the page title and its chunks. ``fallback_title`` is the title a page with none of its own is given,
+    which the text before any heading sits under. The heading paths the page repeats (`assign_paths`) are added to
+    ``repeated`` when one is given."""
     text, front_title = normalise(markdown)
     blocks = parse_blocks(text)
-    # The page's first H1 heads its own section, in its own text, wherever it stands, and no heading below it takes it
-    # into its path: a later H1, or a heading put above it, leaves every other section's key as it was. A page with one
-    # H1 that opens it is titled by it and the line is dropped, as before; otherwise the line stays, keyed on its own
-    # text, so the text under it keeps that key, and a page with several H1s keeps its own title on the Page line.
-    title = ""
-    h1s = [i for i, b in enumerate(blocks) if b.kind == "heading" and b.level == 1]
-    if h1s:
-        first = blocks[h1s[0]]
-        title = first.source or first.title
-        if len(h1s) > 1:
-            title = title_hint or front_title or title
-        if h1s[0] == 0 and len(h1s) == 1:
-            del blocks[0]
-        else:
-            first.title_of_page = True
+    # A page with one H1 is titled by it, and one with several by the title it is given, its front matter's, or its
+    # first H1's. Every H1 line stays where it is: each heads its own section and opens the path of each heading below
+    # it, so a heading added anywhere leaves every other section's path as it was.
+    h1s = [b for b in blocks if b.kind == "heading" and b.level == 1]
+    title = (h1s[0].source or h1s[0].title) if h1s else ""
+    if len(h1s) > 1:
+        title = title_hint or front_title or title
     title = title or title_hint or front_title
     if not blocks:
         return title, []
-    repeats = qualify_headings(blocks, title or fallback_title)
+    repeats = assign_paths(blocks, title or fallback_title)
     if repeated is not None:
         repeated.extend(repeats)
+    repeated_keys = {match_key(path) for path in repeats}
+    title_key = match_key(title or fallback_title)
+
+    def holds_repeat(held: list[Block]) -> bool:
+        return any((match_key(" > ".join(b.path)) if b.path else title_key) in repeated_keys for b in held)
+
     if blocks_length(blocks) <= max_chars:
-        return title, [("", join_blocks(blocks))]
-    repeated_keys = {folded_heading(path) for path in repeats}
+        return title, [Chunk("", join_blocks(blocks), holds_repeat(blocks))]
     chunks = []
     for group in pack_units(page_units(blocks, max_chars), max_chars):
-        body = join_blocks([b for unit in group for b in unit.blocks])
-        lead = group[0]
-        if lead.part is not None and lead.part[0] > 1:
-            # A later part starts inside its section, under no heading line: the note goes first when its path repeats.
-            path = " > ".join(lead.trail if lead.trail is not None else lead.path) or title or fallback_title
-            if folded_heading(path) in repeated_keys:
-                body = f"{REPEATED_PATH_NOTE}\n\n{body}"
-        chunks.append((section_label(group), body))
+        held = [b for unit in group for b in unit.blocks]
+        body = join_blocks(held)
+        lead = held[0]
+        if group[0].part is not None and group[0].part[0] > 1 and lead.kind != "heading":
+            # A later part starts inside its section, under no heading line: it opens with that section's path line,
+            # and the note when the path repeats. Text under the page title alone has no path line, only the note.
+            note = REPEATED_PATH_NOTE if holds_repeat([lead]) else ""
+            path_line = f"{SECTION_PATH}{' > '.join(lead.path)}" if lead.path else ""
+            opening = "\n".join(line for line in (path_line, note) if line)
+            body = f"{opening}\n\n{body}" if opening else body
+        chunks.append(Chunk(section_label(group), body, holds_repeat(held)))
     return title, chunks
 
 
@@ -1490,7 +1491,7 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
         if not sections:
             empty_pages += 1
             continue
-        for section, body in sections:
+        for section, body, repeated_path in sections:
             chunk_id = short_hash(f"{page['key']}\n{section}")
             suffix = 2
             while chunk_id in used_ids:
@@ -1513,8 +1514,9 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
                 "hash": content_hash(text),
                 "file": f"chunks/{chunk_id}.md",
                 "oversize": len(text) > max_chars + 500,
-                # Holds a heading path its page repeats: `write` holds it until the run's keys allow for that.
-                "repeated": REPEATED_PATH_NOTE in text,
+                # Holds a heading path its page repeats, as the chunker found it: `write` holds it until the
+                # instance's keys are said to allow for that.
+                "repeated": repeated_path,
             })
     for stale in run.chunk_dir.glob("*.md"):
         if stale.stem not in used_ids:
