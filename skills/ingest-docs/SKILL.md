@@ -264,8 +264,9 @@ Write one XMD file per instance, `<run>/<instance-slug>.xmd.yml`:
 
 A primary key is a **unique constraint**: two mentions with the same key values are one record.
 
-- **Key only on values the docs always state.** Records are matched by their key, so a record
-  stored without its key value is matched with every other one stored without it. Key only on
+- **Key only on values the docs always state.** Records are matched by their key, and a write
+  with a record that leaves out a key value is refused whole: nothing of its chunk is stored, and
+  `write` holds the chunk as `refused`. Key only on
   values that are stated *every* time the thing is mentioned — a product code, an endpoint path, a version number,
   a command name — and mark those fields `required: true`. Use a composite key when one value is
   not unique alone (`[product, version]`).

@@ -1237,8 +1237,12 @@ class WriteLoopTests(unittest.TestCase):
         self.assertEqual(report["instances"][INSTANCE]["refused"], 1)
         self.assertEqual((report["failures"], report["unknown"], report["stopped"]), ([], [], None))
         self.assertEqual(report["refused"][0]["records_to_fix"][0]["missing"][0]["field"], "last_name")
+        refused = report["refused"]
         self.mode("ok")
-        self.write("--chunks", chunk)
+        code, report = self.write("--chunks", chunk)
+        # Held, not sent: the rerun reports the same refusal and exits 1.
+        self.assertEqual((code, report["instances"][INSTANCE]["refused"], report["refused"]), (1, 1, refused))
+        self.assertEqual(report["instances"][INSTANCE]["completed"], 0)
         self.assertEqual(self.calls("--no-wait"), 1)
 
     def test_a_followed_write_that_was_refused_is_not_sent_again(self) -> None:
