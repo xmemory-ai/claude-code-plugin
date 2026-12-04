@@ -1456,23 +1456,37 @@ def cut_at_quoted_lines(block: Block) -> list[Block]:
     """A paragraph, list, quote or table cut right after each of its lines, or each HTML line break, that ends what
     reads like a path line (`quoted_paths`, a label written over two lines included) when more of its text follows, so
     the section's own path line can be written between them (`assign_paths`). The code it holds is never cut: a label
-    there is code. Each piece keeps its section, and the code it holds by its own lines."""
+    there is code. A table is never cut inside its header, and each later piece of it starts with the header again, its
+    separator line included, so no data row is taken for one. Each piece keeps its section, and the code it holds by its
+    own lines."""
+    if not quoted_paths(block.text):
+        return [block]
     lines = block.text.split("\n")
     in_code = {n for start, end, _ in block.code for n in range(start, end)}
-    # The block's text as (line, text) segments: each line, cut after a line break that follows a label in it.
+    header: list[str] = []
+    if block.kind == "table":
+        header = lines[:2] if len(lines) > 1 and TABLE_SEPARATOR.match(lines[1]) else lines[:1]
+
+    def has_text(text: str) -> bool:
+        return not re.fullmatch(r"[\s>]*", text)
+
+    # The block's text as (line, text) segments: each line, cut after a line break that follows a label in it when more
+    # text follows on the line; each such break is a cut below, so no piece holds two segments of one line.
     segments: list[tuple[int, str]] = []
     for n, line in enumerate(lines):
         rest = line
-        while n not in in_code and (brk := next(
-            (m for m in LINE_BREAK.finditer(rest) if quoted_paths(rest[: m.start()]) and rest[m.end():].strip()), None
+        while n not in in_code and n >= len(header) and (brk := next(
+            (m for m in LINE_BREAK.finditer(rest) if has_text(rest[m.end():]) and quoted_paths(rest[: m.start()])), None
         )):
             segments.append((n, rest[: brk.end()]))
             rest = rest[brk.end():]
         segments.append((n, rest))
+    # The last segment with text: a cut needs text after it, not only blank or quote-marker lines.
+    last = max((k for k, (_, text) in enumerate(segments) if has_text(text)), default=-1)
     # The last line of each code block that holds what reads like a path line: the cut comes after the code.
     code_quoting = {end - 1 for start, end, _ in block.code if quoted_paths("\n".join(lines[start:end]))}
     cuts: list[int] = []
-    for k, (n, text) in enumerate(segments[:-1]):
+    for k, (n, text) in enumerate(segments[: max(last, 0)]):
         prior = segments[k - 1][1] if k else ""
         if n in in_code:
             ends_a_label = n in code_quoting
@@ -1480,7 +1494,7 @@ def cut_at_quoted_lines(block: Block) -> list[Block]:
             ends_a_label = bool(quoted_paths(text)) or (
                 bool(quoted_paths(f"{prior}\n{text}")) and not quoted_paths(prior)
             )
-        if ends_a_label and any(not re.fullmatch(r"[\s>]*", t) for _, t in segments[k + 1 :]):
+        if ends_a_label and n >= len(header):
             cuts.append(k + 1)
     if not cuts:
         return [block]
@@ -1488,9 +1502,8 @@ def cut_at_quoted_lines(block: Block) -> list[Block]:
     for begin, end in zip([0, *cuts], [*cuts, len(segments)]):
         part = segments[begin:end]
         first = part[0][0]
-        numbers = list(dict.fromkeys(m for m, _ in part))
-        text = "\n".join("".join(t for m, t in part if m == n) for n in numbers)
-        code = tuple((s - first, e - first, k) for s, e, k in block.code if first <= s and e - first <= len(numbers))
+        text = "\n".join([*(header if begin else []), *(t for _, t in part)])
+        code = tuple((s - first, e - first, k) for s, e, k in block.code if first <= s and e - first <= len(part))
         pieces.append(replace(block, text=text, code=code))
     return pieces
 

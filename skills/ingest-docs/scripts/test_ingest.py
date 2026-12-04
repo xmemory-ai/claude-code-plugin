@@ -915,6 +915,48 @@ class ChunkingTests(unittest.TestCase):
         cut = f"path: Guide > Examples\n\n{ingest.SECTION_PATH}Guide > Limits\n\nThe limit is 5."
         self.assertIn(cut, chunks[0].body)
 
+    def test_a_table_cut_after_a_quoted_row_keeps_its_header_in_every_piece(self) -> None:
+        # Each piece of a table cut after a row that reads like a path line starts with the table's header, so the
+        # long-table cutter never takes a data row for it; no row is repeated, a short table's included.
+        quote = "| Section path: Guide > Examples | 0 |"
+        rows = [f"| name{i} | " + "v" * 40 + " |" for i in range(200)]
+        for count, size in ((200, 6000), (2, 6000)):
+            with self.subTest(rows=count):
+                table = "\n".join(["| Name | Limit |", "| --- | --- |", quote, *rows[:count]])
+                _, chunks = ingest.chunk_page(f"# Guide\n\n## Limits\n\n{table}\n", "", size)
+                holding = [c.body for c in chunks if "| name" in c.body]
+                self.assertTrue(holding)
+                for body in holding:
+                    # Every row is in a table that starts with the header and its separator, with no blank line between.
+                    for row in re.finditer(r"^\| name\d+ \|", body, re.M):
+                        header = body.rfind("| Name | Limit |\n| --- | --- |\n", 0, row.start())
+                        self.assertGreaterEqual(header, 0, body[row.start():row.start() + 20])
+                        self.assertNotIn("\n\n", body[header:row.start()], body[row.start():row.start() + 20])
+                self.assertEqual([sum(f"| name{i} |" in body for body in holding) for i in range(count)], [1] * count)
+        # A header that reads like a path line is never cut, at a line break in it either.
+        for head in ("| Section path: Guide > Examples | x |", "| Section path: Guide > Examples<br>more | x |"):
+            table = f"{head}\n| --- | --- |\n| a | 1 |"
+            _, chunks = ingest.chunk_page(f"# Guide\n\n## Limits\n\n{table}\n\nThe limit is 5.\n", "", 6000)
+            self.assertIn(f"{table}\n\n{ingest.SECTION_PATH}Guide > Limits\n\nThe limit is 5.", chunks[0].body)
+        # And a header with a line break stays one line when a later row is cut after.
+        head = "| Section path: Guide > Examples<br>more | x |\n| --- | --- |"
+        table = f"{head}\n| Section path: Guide > Other | 1 |\n| a | 2 |"
+        _, chunks = ingest.chunk_page(f"# Guide\n\n## Limits\n\n{table}\n", "", 6000)
+        cut = f"| Section path: Guide > Other | 1 |\n\n{ingest.SECTION_PATH}Guide > Limits\n\n{head}\n| a | 2 |"
+        self.assertIn(f"{head}\n{cut}", chunks[0].body)
+
+    def test_a_cut_keeps_the_code_of_its_piece_and_leaves_a_blank_tail_alone(self) -> None:
+        # The code a piece holds is found at its own lines, so a long fence after the cut stays whole; and a quote
+        # whose label is followed only by its empty marker lines is not cut there.
+        code = [f"echo step {i:04d} " + "x" * 60 for i in range(115)]
+        fence = "\n".join("  " + line for line in ["```bash", *code, "```"])
+        markdown = f"# Guide\n\n## Steps\n\n- Section path: Guide > Examples\n- Run:\n\n{fence}\n- Done.\n"
+        _, chunks = ingest.chunk_page(markdown, "", ingest.MAX_CHARS_DEFAULT)
+        self.assertTrue(any(fence in c.body for c in chunks))
+        quote = "> Write it as\n> Section path: Guide > Examples\n>"
+        _, chunks = ingest.chunk_page(f"# Guide\n\n## Limits\n\n{quote}\n\nThe limit is 5.\n", "", 6000)
+        self.assertIn(f"{quote}\n\n{ingest.SECTION_PATH}Guide > Limits\n\nThe limit is 5.", chunks[0].body)
+
     def test_the_section_s_path_line_written_again_is_its_own_line_with_its_note(self) -> None:
         # Written again right after the quoting block as the section's own line, with the repeat note when the
         # section's path repeats; never before a heading, which writes its own.
