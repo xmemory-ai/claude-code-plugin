@@ -160,6 +160,10 @@ if command == "write-status":
         "overwritten_field_values": [{"object": "CliCommand", "field": "purpose"}],
     }})
 if command == "schema":
+    if mode == "schema_unreadable":
+        out({"error": "HTTP 503: service unavailable", "status": 503, "stage": "request"}, 3)
+    if os.path.exists(os.path.join(state, "schema.json")):
+        out(json.load(open(os.path.join(state, "schema.json"))))
     out({"data_schema": {"objects": {"CliCommand": {"primary_key": ["command"], "fields": {}}}, "relations": {}}})
 if command == "trace":
     # Only the token count is read from a trace.
@@ -768,6 +772,71 @@ class ChunkingTests(unittest.TestCase):
             self.assertEqual(prepared["pages_repeating_a_heading_path"], 1)
             self.assertEqual([row["paths"] for row in prepared["repeated_heading_paths"]], [["A > Limits"]])
 
+    def test_pages_whose_sources_xmemory_reads_as_one_are_held_and_reported(self) -> None:
+        # `/API` and `/api` are two pages, but a key on `[source_url, section]` reads their `Source:` lines alike, so
+        # each page's `Limits` would take the other's key: both pages are held as a repeated path is, and `prepare`
+        # names them. `/v1.10/api` and `/v11.0/api` differ in more than case and are not held.
+        urls = ("https://d.example/API", "https://d.example/api", "https://d.example/v1.10/api",
+                "https://d.example/v11.0/api")
+        with tempfile.TemporaryDirectory() as tmp:
+            run = ingest.Run(os.path.join(tmp, "run"))
+            run.ensure()
+            for n, url in enumerate(urls):
+                Path(run.root, f"p{n}.md").write_text(f"# Rate limits\n\n## Limits\n\nThe limit is {n + 5}.\n")
+            ingest.write_jsonl(run.pages, [{"url": url, "key": ingest.canonical_key(url), "group": "", "title": "",
+                                            "in_scope": True, "body_file": f"p{n}.md"} for n, url in enumerate(urls)])
+            code, prepared = run_main(["prepare", "--run", str(run.root)])
+            held = {row["url"]: row["repeated"] for row in ingest.read_jsonl(run.manifest)}
+        self.assertEqual(code, 0)
+        self.assertEqual(held, dict(zip(urls, (True, True, False, False))))
+        self.assertEqual((prepared["pages_sharing_a_source"], prepared["shared_sources"]), (2, [list(urls[:2])]))
+
+    def test_a_code_block_stays_whole_up_to_the_hard_limit_wherever_it_stands(self) -> None:
+        # About 9,000 characters of code, past the chunk size and under the hard limit: one chunk holds all of it in a
+        # list or a quote as on its own, indented or in an HTML `<pre>` as fenced. The parser reads a list or a quote
+        # as one block, so the code inside it must not be cut with it as text.
+        code = [f"echo step {i:04d} " + "x" * 60 for i in range(115)]
+
+        def fenced(prefix: str, fence: str = "```", lines: list[str] = code) -> str:
+            return "\n".join(prefix + line for line in [fence + "bash", *lines, fence])
+
+        def indented(prefix: str) -> str:
+            return "\n".join(prefix + line for line in code)
+
+        shapes = {
+            "an ordered item": "1. Run this:\n\n" + fenced("   ") + "\n\n2. Done.",
+            "a bullet, no blank line": "- Run this:\n" + fenced("  ") + "\n- Done.",
+            "a nested list": "1. Steps:\n   - Run this:\n\n" + fenced("     ") + "\n\n2. Done.",
+            "a tilde fence": "- Run this:\n\n" + fenced("  ", "~~~") + "\n- Done.",
+            "a quote": "> Run this:\n>\n" + fenced("> ") + "\n>\n> Done.",
+            "a list in a quote": "> 1. Run this:\n>\n" + fenced(">    "),
+            "an item's second paragraph": "- Intro:\n\n  More text.\n\n" + fenced("  "),
+            "indented code in a list": "1. Run this:\n\n" + indented("       ") + "\n\n2. Done.",
+            "indented code": "Run this:\n\n" + indented("    "),
+            "a pre block": "<pre>\n" + indented("") + "\n</pre>",
+            "a pre block in a list": "- Run this:\n\n  <pre>\n" + indented("  ") + "\n  </pre>",
+            "two fences in a list": "- A:\n\n" + fenced("  ", lines=code[:60]) + "\n- B:\n\n"
+            + fenced("  ", lines=code[60:]),
+        }
+        for shape, block in shapes.items():
+            with self.subTest(shape):
+                markdown = f"# Guide\n\n## Steps\n\n{block}\n\n## After\n\nend\n"
+                _, chunks = ingest.chunk_page(markdown, "", ingest.MAX_CHARS_DEFAULT)
+                for whole in (code[:60], code[60:]) if shape == "two fences in a list" else (code,):
+                    self.assertTrue(any(all(line in c.body for line in whole) for c in chunks))
+
+    def test_a_code_block_inside_a_list_past_the_hard_limit_is_cut_into_fenced_pieces(self) -> None:
+        code = [f"echo step {i:04d} " + "x" * 60 for i in range(300)]
+        block = "1. Run this:\n\n" + "\n".join("   " + line for line in ["```bash", *code, "```"]) + "\n\n2. Done."
+        _, chunks = ingest.chunk_page(f"# Guide\n\n## Steps\n\n{block}\n", "", ingest.MAX_CHARS_DEFAULT)
+        pieces = [c.body for c in chunks if "echo step" in c.body]
+        self.assertGreater(len(pieces), 1)
+        for body in pieces:
+            self.assertLessEqual(len(body), ingest.MAX_CHARS_DEFAULT * ingest.HARD_MAX_FACTOR + 200)
+            # Each piece is opened and closed as the page fences it.
+            self.assertEqual((body.count("   ```bash"), body.count("```")), (1, 2), body[:80])
+        self.assertTrue(all(any(line in body for body in pieces) for line in code))
+
     def test_only_a_code_block_past_the_hard_limit_is_cut(self) -> None:
         code = "```\n" + "\n".join(f"line {i:05d} " + "x" * 40 for i in range(600)) + "\n```"
         _, chunks = ingest.chunk_page("# Big\n\n## Code\n\n" + code + "\n\n## After\n\nend\n", "", 1500)
@@ -1136,6 +1205,11 @@ class WriteLoopTests(unittest.TestCase):
             return 0
         return sum(1 for line in path.read_text().splitlines() if command in json.loads(line))
 
+    def schema(self, **keys: list[str]) -> None:
+        """The schema the fake reads back from here on: each object with the primary key given."""
+        objects = {name: {"primary_key": key, "fields": {}} for name, key in keys.items()}
+        (self.state / "schema.json").write_text(json.dumps({"data_schema": {"objects": objects, "relations": {}}}))
+
     def write(self, *extra: str) -> tuple[int, dict]:
         return self.write_to(INSTANCE, *extra)
 
@@ -1276,6 +1350,44 @@ class WriteLoopTests(unittest.TestCase):
         _, status = run_main(["status", "--run", self.run_dir])
         mine, other = status["instances"][INSTANCE], status["instances"][OTHER]
         self.assertEqual((mine["held_repeated_path"], other["held_repeated_path"]), (0, 1))
+
+    def test_keys_that_allowed_for_repeated_paths_and_changed_since_no_longer_do(self) -> None:
+        # Told under `[source_url, section, name]` that the keys allow for repeated paths, the run must not take that
+        # for the keys changed later to `[source_url, section]`, which a page that repeats a path breaks: a refresh
+        # that adds a third `Limits` is held, in write and in status, until the run is told so under the new keys.
+        self.schema(Limit=["source_url", "section", "name"])
+        repeated = "# Beta\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n"
+        (self.docs / "beta.md").write_text(repeated)
+        run_main(["prepare", "--run", self.run_dir])
+        code, report = self.write("--all", "--repeated-paths-keyed")
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 3))
+        self.schema(Limit=["source_url", "section"])
+        (self.docs / "beta.md").write_text(repeated + "\n## Limits\n\nThe limit is 12.\n")
+        run_main(["prepare", "--run", self.run_dir, "--refresh"])
+        sent = self.calls("--no-wait")
+        code, report = self.write("--all")
+        self.assertEqual((code, report["instances"][INSTANCE]["held_repeated_path"]), (1, 1))
+        self.assertEqual(self.calls("--no-wait"), sent)
+        _, status = run_main(["status", "--run", self.run_dir])
+        self.assertEqual(status["instances"][INSTANCE]["held_repeated_path"], 1)
+        code, report = self.write("--all", "--repeated-paths-keyed")
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
+
+    def test_keys_that_cannot_be_read_allow_for_no_repeated_path(self) -> None:
+        # Whether the keys are still those the run was told allow for repeated paths is known only by reading them:
+        # while the schema cannot be read, a repeated path is held, with --repeated-paths-keyed too.
+        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n")
+        run_main(["prepare", "--run", self.run_dir])
+        self.assertEqual(self.write("--all", "--repeated-paths-keyed")[0], 0)
+        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 6.\n\n## Limits\n\nThe limit is 9.\n")
+        run_main(["prepare", "--run", self.run_dir, "--refresh"])
+        self.mode("schema_unreadable")
+        for extra in ((), ("--repeated-paths-keyed",)):
+            code, report = self.write("--all", *extra)
+            self.assertEqual((code, report["instances"][INSTANCE]["held_repeated_path"]), (1, 1), extra)
+        self.mode("ok")
+        code, report = self.write("--all")
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
 
     def test_status_lists_every_instance_a_write_named_even_with_nothing_sent(self) -> None:
         (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n")
