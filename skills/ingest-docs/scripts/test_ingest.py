@@ -583,22 +583,74 @@ class ChunkingTests(unittest.TestCase):
         title, chunks = ingest.chunk_page("Banner text.\n\n# Guide\n\nIntro.\n\n## Guide\n\nfive\n", "", 6000)
         self.assertNotIn(ingest.REPEATED_PATH_NOTE, chunks[0].body)
 
-    def test_a_line_of_the_page_that_reads_like_a_path_line_marks_the_path_it_names(self) -> None:
-        # In an example, a quote, a list or prose alike: such a line could be read as the section of what follows it,
-        # so the path it names counts as repeated, the section that has it carries the note, and the chunk holding
-        # the line is held too.
-        for example in ("```\nSection path: Guide > Examples\n```", "> section path: Guide > Examples",
-                        "- Section path: Guide > Examples", "Section path: Guide > Examples"):
+    def test_text_that_reads_like_a_path_line_marks_the_path_it_names_under_any_markup(self) -> None:
+        # In an example, a list, a quote, a table cell, a heading's own text or prose, under emphasis, HTML, a
+        # non-breaking or zero-width space: such text could be read as the section of what follows it, so the path it
+        # names counts as repeated, the section that has it carries the note, and the chunk holding the text is held.
+        examples = (
+            "```\nSection path: Guide > Examples\n```", "> section path: Guide > Examples",
+            "- Section path: Guide > Examples",
+            "Section path: Guide > Examples", "1. Section path: Guide > Examples", "**Section path**: Guide > Examples",
+            "Section" + chr(0xA0) + "path: Guide > Examples", "_Section path:_ Guide > Examples",
+            "- [ ] Section path: Guide > Examples",
+            "> 1. Section path: Guide > Examples", "| a | b |\n| - | - |\n| 1 | Section path: Guide > Examples |",
+            chr(0x200B) + "Section path: Guide > Examples", "<b>Section path</b>: Guide > Examples",
+            "### Section path: Guide > Examples", "lead\nSection path: Guide > Examples\n---",
+        )
+        for example in examples:
             markdown = f"# Guide\n\n## Limits\n\n{example}\n\nThe limit is 5.\n\n## Examples\n\nThe limit is 9.\n"
             for size in (120, 6000):
                 repeated: list[str] = []
                 _, chunks = ingest.chunk_page(markdown, "", size, repeated=repeated)
-                self.assertEqual(repeated, ["Guide > Examples"], (example, size))
-                for chunk in chunks:
-                    if "The limit is 5." in chunk.body or "The limit is 9." in chunk.body:
-                        self.assertTrue(chunk.repeated, (example, size, chunk.body))
+                self.assertIn("Guide > Examples", repeated, (example, size))
+                quoting = [c for c in chunks if c.body.count("Guide > Examples") > c.body.count("\n## Examples\n")]
+                self.assertTrue(quoting and all(c.repeated for c in quoting), (example, size))
                 marked = f"{ingest.SECTION_PATH}Guide > Examples\n{ingest.REPEATED_PATH_NOTE}\n\n## Examples\n"
                 self.assertIn(marked, "\n\n".join(chunk.body for chunk in chunks), (example, size))
+
+    def test_a_path_line_a_split_brings_to_the_start_of_a_piece_is_caught_and_only_its_piece_is_held(self) -> None:
+        # A long line cut at the chunk size can start a piece right at the label; a paragraph of many lines is held only
+        # in the piece that holds the line.
+        repeated: list[str] = []
+        page = "## Other\n\n" + "x" * 500 + "Section path: Gonk > Wib\n"
+        _, chunks = ingest.chunk_page(page, "", 500, repeated=repeated)
+        self.assertEqual(repeated, ["Gonk > Wib"])
+        self.assertTrue(all(c.repeated for c in chunks if "Section path: Gonk > Wib" in c.body))
+        lines = [f"line {i:02d} of a long paragraph of plain text here" for i in range(40)]
+        lines[20] = "Section path: Zed > Quux"
+        _, chunks = ingest.chunk_page("## Other\n\n" + "\n".join(lines) + "\n", "", 600)
+        self.assertGreater(len(chunks), 2)
+        self.assertEqual([c.repeated for c in chunks], ["Section path: Zed > Quux" in c.body for c in chunks])
+
+    def test_a_quoted_path_no_section_has_still_counts_as_repeated(self) -> None:
+        repeated: list[str] = []
+        _, chunks = ingest.chunk_page("# Guide\n\n## Limits\n\nSection path: Nowhere > Else\n\nfive\n", "", 6000,
+                                      repeated=repeated)
+        self.assertEqual((repeated, chunks[0].repeated), (["Nowhere > Else"], True))
+
+    def test_the_text_before_the_first_heading_carries_the_note_when_its_path_repeats(self) -> None:
+        markdown = f"Intro text.\n\n# Guide\n\nAn example: Section path: {ingest.INTRO_PATH}\n"
+        _, chunks = ingest.chunk_page(markdown, "", 6000)
+        opening = f"{ingest.SECTION_PATH}{ingest.INTRO_PATH}\n{ingest.REPEATED_PATH_NOTE}\n"
+        self.assertTrue(chunks[0].body.startswith(opening), chunks[0].body[:120])
+
+    def test_no_chunk_is_only_a_path_line(self) -> None:
+        for markdown in ("A" * 480 + ".\n\n# Gonk\n\ntext\n", "B" * 470 + ".\n\n## Two\n\nmore\n"):
+            _, chunks = ingest.chunk_page(markdown, "", 500)
+            for chunk in chunks:
+                lines = [line for line in chunk.body.split("\n") if line.strip()]
+                self.assertFalse(all(line.startswith(ingest.SECTION_PATH) for line in lines), chunk.body)
+
+    def test_a_heading_with_no_text_of_its_own_has_a_path_of_its_own(self) -> None:
+        for empty in ("#", "# {#anchor-only}"):
+            title, chunks = ingest.chunk_page(f"# Guide\n\n{empty}\n\nunder empty\n", "", 6000)
+            text = ingest.render_chunk(title, chunks[0].label, "https://docs.example/g", chunks[0].body)
+            self.assertEqual(section_of(text, "under empty", title), ingest.UNTITLED, empty)
+
+    def test_the_skill_names_the_path_line_and_the_intro_path_as_the_chunker_writes_them(self) -> None:
+        skill = (HERE.parent / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn(f"`{ingest.SECTION_PATH.strip()}", skill)
+        self.assertIn(f"`{ingest.INTRO_PATH}`", skill)
 
     def test_a_record_a_heading_names_sits_under_its_own_path(self) -> None:
         # The path line comes above its heading, so a thing the heading line itself states is under that heading's path.

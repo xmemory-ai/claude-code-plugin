@@ -871,8 +871,13 @@ class Block:
     path: tuple[str, ...] = ()
     # Written by the chunker rather than taken from the page: the path line of the text before the first heading.
     generated: bool = False
-    # Its text holds a line that reads like a path line (`assign_paths`).
+    # A heading whose own lines hold what reads like a path line (`assign_paths`); other blocks are read per piece.
     quotes_path: bool = False
+
+    @property
+    def opens(self) -> bool:
+        """It introduces the text after it, a heading or the generated path line, so no part ends with it."""
+        return self.kind == "heading" or self.generated
 
 
 def source_heading(raw: str) -> str:
@@ -1108,11 +1113,11 @@ def pack_blocks(blocks: list[Block], max_chars: int) -> list[list[Block]]:
     parts: list[list[Block]] = []
     current: list[Block] = []
     for block in expand_oversize(blocks, max_chars):
-        only_headings = all(b.kind == "heading" for b in current)
+        only_headings = all(b.opens for b in current)
         if current and not only_headings and blocks_length(current + [block]) > max_chars:
             carry: list[Block] = []
-            # A heading never ends a part: it moves on with the text it introduces.
-            while len(current) > 1 and current[-1].kind == "heading":
+            # A heading, or a path line, never ends a part: it moves on with the text it introduces.
+            while len(current) > 1 and current[-1].opens:
                 carry.insert(0, current.pop())
             parts.append(current)
             current = carry
@@ -1142,7 +1147,7 @@ def page_units(blocks: list[Block], max_chars: int) -> list[Unit]:
     merged: list[Unit] = []
     pending: list[Block] = []
     for unit in units:
-        if all(b.kind == "heading" for b in unit.blocks):
+        if all(b.opens for b in unit.blocks):
             pending.extend(unit.blocks)
             continue
         if pending:
@@ -1175,8 +1180,8 @@ def section_label(units: list[Unit]) -> str:
         trail = units[0].trail if units[0].trail is not None else units[0].path
         return f"{' > '.join(trail)} (part {k} of {n})".strip()
     if not units[0].path:
-        # Text before the page's first heading sits under the page title alone, whatever section is packed after it:
-        # the breadcrumb names none, and each section after it names itself in its heading line.
+        # Text before the page's first heading is under no heading, whatever section is packed after it: the
+        # breadcrumb names none, its path line names it (INTRO_PATH), and each section after it names its own.
         return f"(part {units[0].part[0]} of {units[0].part[1]})" if len(units) == 1 and units[0].part else ""
     paths = [u.path for u in units if u.path]
     if not paths:
@@ -1309,13 +1314,37 @@ INTRO_PATH = "(before any heading)"
 # Written after the path line of each section whose path the page uses more than once: the path does not tell those
 # sections apart.
 REPEATED_PATH_NOTE = "(This heading path appears more than once on this page.)"
-# A line of the page's own text that reads like a path line (in a quote, a list or code too).
-QUOTED_PATH = re.compile(r"^[\s>*+\-#`|]*" + re.escape(SECTION_PATH.strip()) + r"\s*(.*)$", re.I)
+# The name a heading with no text of its own (`#`, `# {#anchor}`) has in a path.
+UNTITLED = "(untitled heading)"
+# The path line's label wherever the page's own text holds it, read in `plain_text`, with the rest of its line or cell:
+# the path it names.
+QUOTED_PATH = re.compile(r"section\s*path\s*:([^\n|]*)", re.I)
+
+
+def plain_text(text: str) -> str:
+    """Text as a reader of the write sees its words: Unicode spaces (a non-breaking one) read as spaces, and format
+    characters (a zero-width space), markup (emphasis, code ticks, escapes) and HTML tags dropped."""
+    text = "".join(" " if unicodedata.category(c) == "Zs" else c for c in text if unicodedata.category(c) != "Cf")
+    return re.sub(r"<[^<>\n]*>|[*_~`\\]", "", text)
+
+
+def quoted_paths(text: str) -> list[str]:
+    """The paths a piece of the page's own text names in what reads like a path line, the label read case aside and
+    under any markup (`plain_text`): in a list, a quote, a table cell or a heading's text alike, and wherever in a line
+    it stands, since a piece cut from a long line or paragraph can start right before it."""
+    return [m.group(1).strip() for m in QUOTED_PATH.finditer(plain_text(text))]
 
 
 def path_of(block: Block) -> str:
     """The section a block belongs to, as its path line gives it."""
-    return " > ".join(block.path) or INTRO_PATH
+    return " > ".join(block.path) if block.path else INTRO_PATH
+
+
+def quotes_a_path(block: Block) -> bool:
+    """Whether this block, a piece of one included, holds what reads like a path line of the page's own text."""
+    if block.generated:
+        return False
+    return block.quotes_path if block.kind == "heading" else bool(quoted_paths(block.text))
 
 
 def assign_paths(blocks: list[Block]) -> list[str]:
@@ -1326,40 +1355,37 @@ def assign_paths(blocks: list[Block]) -> list[str]:
     put above or below a section leaves its path as it was.
 
     A path the page uses for more than one section, compared by `match_key`, keeps its own text and is never numbered,
-    since a number moves when the page changes; each such section carries REPEATED_PATH_NOTE instead. A line of the page
-    that reads like a path line (QUOTED_PATH) could be taken for one, so the path it names counts as repeated too, and
-    the block holding it is marked (`Block.quotes_path`). Returns the repeated paths as the page first writes them."""
+    since a number moves when the page changes; each such section carries REPEATED_PATH_NOTE instead. Text of the page
+    that reads like a path line (`quoted_paths`), a heading's own text included, could be taken for one, so the path it
+    names counts as repeated even alone. Returns the repeated paths as the page first writes them."""
     stack: list[tuple[int, str]] = []
-    headings: list[Block] = []
     for block in blocks:
         if block.kind == "heading":
             while stack and stack[-1][0] >= block.level:
                 stack.pop()
-            stack.append((block.level, block.source or block.title))
-            headings.append(block)
+            stack.append((block.level, block.source or block.title or UNTITLED))
         block.path = tuple(name for _, name in stack)
     if blocks and blocks[0].kind != "heading":
         blocks.insert(0, Block("text", "", generated=True))
-    # Each block's paths in page order: a section's own, or those its text quotes in lines that read like path lines.
-    named: list[tuple[Block, list[str]]] = []
+    # Each block's paths in page order, each with how often it counts: a section's own once, and each path the page's
+    # text quotes twice, since no section of the page has it alone.
+    named: list[tuple[Block, list[tuple[str, int]]]] = []
     for block in blocks:
-        if block.kind == "heading" or block.generated:
-            named.append((block, [path_of(block)]))
-            continue
-        quotes = [m.group(1).strip() for m in map(QUOTED_PATH.match, block.text.split("\n")) if m]
-        block.quotes_path = bool(quotes)
-        named.append((block, quotes))
+        quotes = [] if block.generated else quoted_paths(block.text)
+        if block.kind == "heading":
+            block.quotes_path = bool(quotes)
+        own = [(path_of(block), 1)] if block.opens else []
+        named.append((block, own + [(path, 2) for path in quotes]))
     counts: dict[str, int] = {}
-    for block, paths in named:
-        for path in paths:
-            # A quoted path line is never a section of the page: the path it names counts as repeated even alone.
-            counts[match_key(path)] = counts.get(match_key(path), 0) + (2 if block.quotes_path else 1)
+    for _, paths in named:
+        for path, weight in paths:
+            counts[match_key(path)] = counts.get(match_key(path), 0) + weight
     repeated: dict[str, str] = {}
     for block, paths in named:
-        for path in paths:
+        for path, _ in paths:
             if counts[match_key(path)] > 1:
                 repeated.setdefault(match_key(path), path)
-        if block.kind == "heading" or block.generated:
+        if block.opens:
             line = f"{SECTION_PATH}{path_of(block)}"
             if counts[match_key(path_of(block))] > 1:
                 line += f"\n{REPEATED_PATH_NOTE}"
@@ -1398,7 +1424,8 @@ def chunk_page(
     repeated_keys = {match_key(path) for path in repeats}
 
     def holds_repeat(held: list[Block]) -> bool:
-        return any(b.quotes_path or match_key(path_of(b)) in repeated_keys for b in held)
+        # Read per piece: a chunk is held for a quoted path line only when one of its own pieces holds that line.
+        return any(quotes_a_path(b) or match_key(path_of(b)) in repeated_keys for b in held)
 
     if blocks_length(blocks) <= max_chars:
         return title, [Chunk("", join_blocks(blocks), holds_repeat(blocks))]
