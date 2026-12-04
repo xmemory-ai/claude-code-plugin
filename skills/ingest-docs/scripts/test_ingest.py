@@ -622,6 +622,36 @@ class ChunkingTests(unittest.TestCase):
         self.assertGreater(len(chunks), 2)
         self.assertEqual([c.repeated for c in chunks], ["Section path: Zed > Quux" in c.body for c in chunks])
 
+    def test_the_label_is_found_after_html_like_text_and_under_references_and_wide_forms(self) -> None:
+        # A `<` earlier on the line with the path's own ` > ` looks like a tag once tags are dropped, so the text is
+        # read as written too; character references, a full-width colon, a link and a zero-width space inside the
+        # label all still read as the label.
+        for line in ("For n <= 3, Section path: Gonk > Wib", "| limit | < 100 | Section path: Gonk > Wib |",
+                     "x <- y; Section path: Gonk > Wib", "a << 2. Section path: Gonk > Wib",
+                     "Section path" + chr(0xFF1A) + " Gonk > Wib", "Section path&#58; Gonk > Wib",
+                     "Section path&colon; Gonk > Wib", "Section&nbsp;path: Gonk > Wib", "[Section path](x): Gonk > Wib",
+                     "Sec" + chr(0x200B) + "tion path: Gonk > Wib"):
+            repeated: list[str] = []
+            markdown = f"# Gonk\n\n## Wib\n\nreal\n\n## Other\n\n{line}\n\nThe quota is 9.\n"
+            _, chunks = ingest.chunk_page(markdown, "", 4000, repeated=repeated)
+            self.assertEqual(repeated, ["Gonk > Wib"], line)
+            self.assertTrue(chunks[0].repeated, line)
+
+    def test_a_word_that_ends_in_section_or_a_code_key_is_no_label(self) -> None:
+        for line in ("The intersection path: a b", "A subsection path: here", "The cross-section path: there",
+                     "## Intersection path: overview", "section_path: gonk", "sectionPath: gonk",
+                     "def f(section_path: str) -> None:"):
+            repeated: list[str] = []
+            _, chunks = ingest.chunk_page(f"# Gonk\n\n## Other\n\n{line}\n\nThe quota is 9.\n", "", 4000,
+                                          repeated=repeated)
+            self.assertEqual((repeated, chunks[0].repeated), ([], False), line)
+
+    def test_a_report_shows_a_quoted_path_cut_to_its_cap(self) -> None:
+        repeated: list[str] = []
+        ingest.chunk_page("# Gonk\n\n## Other\n\nSection path: " + "y" * 6000 + "\n", "", 4000, repeated=repeated)
+        self.assertEqual(len(repeated), 1)
+        self.assertLessEqual(len(repeated[0]), ingest.QUOTED_PATH_SHOWN + 3)
+
     def test_a_quoted_path_no_section_has_still_counts_as_repeated(self) -> None:
         repeated: list[str] = []
         _, chunks = ingest.chunk_page("# Guide\n\n## Limits\n\nSection path: Nowhere > Else\n\nfive\n", "", 6000,

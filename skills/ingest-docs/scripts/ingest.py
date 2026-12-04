@@ -1316,23 +1316,39 @@ INTRO_PATH = "(before any heading)"
 REPEATED_PATH_NOTE = "(This heading path appears more than once on this page.)"
 # The name a heading with no text of its own (`#`, `# {#anchor}`) has in a path.
 UNTITLED = "(untitled heading)"
-# The path line's label wherever the page's own text holds it, read in `plain_text`, with the rest of its line or cell:
-# the path it names.
-QUOTED_PATH = re.compile(r"section\s*path\s*:([^\n|]*)", re.I)
+# The path line's label wherever the page's own text holds it (`readings`), as a phrase of its own: not inside a word
+# (`intersection path:`, `cross-section path:`, `section_path:`), with the rest of its line or cell: the path it names.
+QUOTED_PATH = re.compile(r"(?<![\w-])section\s+path\s*:([^\n|]*)", re.I)
+# How much of a quoted path a report shows: the page's own text, which may run on, is not the agent's to read.
+QUOTED_PATH_SHOWN = 200
 
 
-def plain_text(text: str) -> str:
-    """Text as a reader of the write sees its words: Unicode spaces (a non-breaking one) read as spaces, and format
-    characters (a zero-width space), markup (emphasis, code ticks, escapes) and HTML tags dropped."""
+def readings(text: str) -> tuple[str, str]:
+    """Text as a reader of the write may see its words, two ways: as written, with character references decoded,
+    compatibility forms folded (NFKC: a full-width colon reads as a colon), Unicode spaces (a non-breaking one) as
+    spaces and format characters (a zero-width space) dropped; and the same with its markup gone too (emphasis, code
+    ticks, escapes, HTML tags, a link read as its text). Both are read, since an HTML-like stretch (`n <= 3 ... >`)
+    may hide the label once tags are dropped."""
+    text = unicodedata.normalize("NFKC", html.unescape(text))
     text = "".join(" " if unicodedata.category(c) == "Zs" else c for c in text if unicodedata.category(c) != "Cf")
-    return re.sub(r"<[^<>\n]*>|[*_~`\\]", "", text)
+    plain = re.sub(r"\[([^\]\n]*)\]\([^)\n]*\)", r"\1", text)
+    return text, re.sub(r"<[^<>\n]*>|[*_~`\\]", "", plain)
 
 
 def quoted_paths(text: str) -> list[str]:
     """The paths a piece of the page's own text names in what reads like a path line, the label read case aside and
-    under any markup (`plain_text`): in a list, a quote, a table cell or a heading's text alike, and wherever in a line
+    under any markup (`readings`): in a list, a quote, a table cell or a heading's text alike, and wherever in a line
     it stands, since a piece cut from a long line or paragraph can start right before it."""
-    return [m.group(1).strip() for m in QUOTED_PATH.finditer(plain_text(text))]
+    found: dict[str, str] = {}
+    for reading in readings(text):
+        for m in QUOTED_PATH.finditer(reading):
+            found.setdefault(match_key(m.group(1)), m.group(1).strip())
+    return list(found.values())
+
+
+def shown_path(path: str) -> str:
+    """A path as a report shows it: at most QUOTED_PATH_SHOWN characters."""
+    return path if len(path) <= QUOTED_PATH_SHOWN else path[:QUOTED_PATH_SHOWN].rstrip() + "..."
 
 
 def path_of(block: Block) -> str:
@@ -1419,8 +1435,6 @@ def chunk_page(
     if not blocks:
         return title, []
     repeats = assign_paths(blocks)
-    if repeated is not None:
-        repeated.extend(repeats)
     repeated_keys = {match_key(path) for path in repeats}
 
     def holds_repeat(held: list[Block]) -> bool:
@@ -1428,10 +1442,18 @@ def chunk_page(
         return any(quotes_a_path(b) or match_key(path_of(b)) in repeated_keys for b in held)
 
     if blocks_length(blocks) <= max_chars:
+        if repeated is not None:
+            repeated.extend(shown_path(path) for path in repeats)
         return title, [Chunk("", join_blocks(blocks), holds_repeat(blocks))]
     chunks = []
     for group in pack_units(page_units(blocks, max_chars), max_chars):
         held = [b for unit in group for b in unit.blocks]
+        # A cut through a long line can start a piece with what reads as the label though the page glued it to a word:
+        # that piece holds a quoted path line too, which the report names beside the page's own.
+        # A piece of a quote the page holds shows a prefix of it: only a path no reported one starts with is new.
+        for path in (p for b in held if not b.opens for p in quoted_paths(b.text)):
+            if not any(match_key(r).startswith(match_key(path)) for r in repeats):
+                repeats.append(path)
         body = join_blocks(held)
         lead = held[0]
         if group[0].part is not None and group[0].part[0] > 1 and lead.kind != "heading" and not lead.generated:
@@ -1442,6 +1464,8 @@ def chunk_page(
                 opening += f"\n{REPEATED_PATH_NOTE}"
             body = f"{opening}\n\n{body}"
         chunks.append(Chunk(section_label(group), body, holds_repeat(held)))
+    if repeated is not None:
+        repeated.extend(shown_path(path) for path in repeats)
     return title, chunks
 
 
