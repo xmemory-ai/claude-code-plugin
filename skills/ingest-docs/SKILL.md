@@ -282,12 +282,13 @@ A primary key is a **unique constraint**: two mentions with the same key values 
   - `source_url`: the chunk's `Source:` line, as written (two pages whose `Source:` lines differ
     only in case, accents or other signs xmemory reads alike, `/API` and `/api` or `/rate–limits`
     and `/rate-limits`, read as one to xmemory: `prepare` lists them under `shared_sources` and
-    `write` holds their chunks as it holds a repeated path, below; so are pages whose sources
+    `write` holds their chunks under `held_shared_source`, below; so are pages whose sources
     differ in punctuation alone, `/v1.10` and `/v11.0`, which xmemory may tell apart; if two are
     one page, leave all but one out with `--exclude =URL`, its exact URL, and prepare again,
     repeating the run's earlier excludes with it, since a new `--exclude` replaces them; if they
-    are different pages, every type keyed on the source, a page record keyed on its URL included,
-    needs a value its records state as well, or such records left out, before both are released);
+    are different pages, key every type keyed on the source, a page record keyed on its URL
+    included, on a value its records state as well, or leave such records out, then pass
+    `--shared-sources-keyed`);
   - `section`: the section the thing sits in, as the chunk names it: the nearest `Section path:`
     line above it in the chunk's text, without that label (the chunk writes one above every
     heading, a thing the heading itself names included, above the text before the page's first
@@ -567,10 +568,17 @@ the Console shows what the run used.
   well ([Keys](#keys-settle-them-in-the-pilot); check the change with `xmemcli schema dry-run`),
   then write again with `--repeated-paths-keyed`, which the run remembers for the instances that
   write names, for the keys it read then: while a later `write` reads other keys, or cannot read
-  the schema, the chunks are held again. A chunk marked `shared_source` comes from a page whose
-  `Source:` line xmemory may read as another page's (`shared_sources` in `prepare`; one page twice
-  → `--exclude =URL`, with the run's earlier excludes, which it replaces). `status` counts them, by
-  the keys the newest `write` read.
+  the schema, the chunks are held again. `status` counts them, by the keys the newest `write`
+  read.
+- **`held_shared_source`** — a chunk comes from a page whose `Source:` line xmemory may read as
+  another page's (`shared_sources` in `prepare`), and the run has not been told that instance's
+  keys keep that collision apart: it was not sent (`held_shared_source_count`,
+  `held_shared_source_next`). One page twice → `--exclude =URL`, with the run's earlier excludes,
+  which it replaces; different pages → key every source-keyed type on a value its records state as
+  well, or leave such records out, then write again with `--shared-sources-keyed`. That holds for
+  the collisions `prepare` lists then and the keys `write` reads then: a page joining a collision
+  later, other keys or an unreadable schema hold the chunks again. `--repeated-paths-keyed` does
+  not release them. `status` counts them.
 - **`pending`** — still processing when the wait ran out; the same command checks them again
   without resending.
 - **`unknown`** — the script could not confirm the outcome (for example, the connection dropped

@@ -795,7 +795,8 @@ class ChunkingTests(unittest.TestCase):
             ingest.write_jsonl(run.pages, [{"url": url, "key": ingest.canonical_key(url), "group": "", "title": "",
                                             "in_scope": True, "body_file": f"p{n}.md"} for n, url in enumerate(urls)])
             code, prepared = run_main(["prepare", "--run", str(run.root)])
-            held = {row["url"]: row["repeated"] for row in ingest.read_jsonl(run.manifest)}
+            held = {row["url"]: row.get("shared_source", False) for row in ingest.read_jsonl(run.manifest)}
+            self.assertFalse(any(row["repeated"] for row in ingest.read_jsonl(run.manifest)))
             self.assertEqual(code, 0)
             self.assertEqual(held, dict(zip(urls, (*[True] * 8, False))))
             self.assertEqual(
@@ -803,7 +804,7 @@ class ChunkingTests(unittest.TestCase):
                 (8, [list(urls[0:2]), list(urls[2:4]), list(urls[4:6]), list(urls[6:8])]),
             )
             code, prepared = run_main(["prepare", "--run", str(run.root), "--exclude", "=https://d.example/API"])
-            held = {row["url"]: row["repeated"] for row in ingest.read_jsonl(run.manifest)}
+            held = {row["url"]: row.get("shared_source", False) for row in ingest.read_jsonl(run.manifest)}
         self.assertEqual((code, held["https://d.example/api"], "https://d.example/API" in held), (0, False, False))
         self.assertEqual(prepared["pages_sharing_a_source"], 6)
 
@@ -951,15 +952,9 @@ class ChunkingTests(unittest.TestCase):
         cut = f"| Section path: Guide > Other | 1 |\n\n{ingest.SECTION_PATH}Guide > Limits\n\n{head}\n| a | 2 |"
         self.assertIn(f"{head}\n{cut}", chunks[0].body)
 
-    def test_a_table_is_cut_only_between_whole_rows_its_parsed_header_on_each_piece(self) -> None:
-        # A line break inside a cell after a label never cuts the row, and each later piece starts with the header
-        # and separator as the parser reads them, a single-dash separator included: the rows the parser reads in the
-        # sent chunk are the page's own, with their values in their columns.
-        table = (
-            "| Name | Note | Max |\n| - | - | - |\n"
-            "| Widget | Section path: Examples<br>Standard | 100 |\n| Gadget | x | 5 |"
-        )
-        title, chunks = ingest.chunk_page(f"# Guide\n\n## Limits\n\n{table}\n", "", 6000)
+    @staticmethod
+    def table_rows(chunks: list[ingest.Chunk]) -> list[list[str]]:
+        """The table rows the parser reads in the chunks' bodies, header rows included, each as its cells."""
         rows: list[list[str]] = []
         for chunk in chunks:
             tokens = ingest.markdown_parser().parse(chunk.body)
@@ -972,8 +967,31 @@ class ChunkingTests(unittest.TestCase):
                         if inner.type == "inline":
                             cells.append(inner.content)
                     rows.append(cells)
-        data = [row for row in rows if row != ["Name", "Note", "Max"]]
-        self.assertEqual(data, [["Widget", "Section path: Examples<br>Standard", "100"], ["Gadget", "x", "5"]])
+        return rows
+
+    def test_a_table_is_cut_only_between_whole_rows_its_parsed_header_on_each_piece(self) -> None:
+        # A line break inside a cell after a label never cuts the row, and each later piece starts with the header
+        # and separator as the parser reads them, a single-dash separator included: the rows the parser reads in the
+        # sent chunk are the page's own, with their values in their columns, a table inside a quote included.
+        table = (
+            "| Name | Note | Max |\n| - | - | - |\n"
+            "| Widget | Section path: Examples<br>Standard | 100 |\n| Gadget | x | 5 |"
+        )
+        quoted = "\n".join("> " + line for line in table.split("\n"))
+        for shape, block in (("top level", table), ("in a quote", quoted)):
+            with self.subTest(shape):
+                _, chunks = ingest.chunk_page(f"# Guide\n\n## Limits\n\n{block}\n\nThe limit is 5.\n", "", 6000)
+                data = [row for row in self.table_rows(chunks) if row != ["Name", "Note", "Max"]]
+                self.assertEqual(data, [["Widget", "Section path: Examples<br>Standard", "100"], ["Gadget", "x", "5"]])
+
+    def test_a_long_table_with_a_single_dash_delimiter_keeps_it_in_every_part(self) -> None:
+        # The size-driven cutter too takes the header and delimiter the parser opened the table on.
+        rows = [f"| name{i} | " + "v" * 40 + " |" for i in range(300)]
+        table = "\n".join(["| Name | Limit |", "| - | - |", *rows])
+        _, chunks = ingest.chunk_page(f"# Guide\n\n## Limits\n\n{table}\n", "", 6000)
+        self.assertGreater(len(chunks), 1)
+        data = [row for row in self.table_rows(chunks) if row != ["Name", "Limit"]]
+        self.assertEqual(data, [[f"name{i}", "v" * 40] for i in range(300)])
 
     def test_a_cut_keeps_the_code_of_its_piece_and_leaves_a_blank_tail_alone(self) -> None:
         # The code a piece holds is found at its own lines, so a long fence after the cut stays whole; and a quote
@@ -1490,7 +1508,7 @@ class WriteLoopTests(unittest.TestCase):
         code, report = self.write("--all")
         self.assertEqual(report["instances"][INSTANCE], {
             "completed": 1, "already_written": 2, "failed": 0, "refused": 0, "pending": 0, "unknown": 0,
-            "not_attempted": 0, "held_repeated_path": 0,
+            "not_attempted": 0, "held_repeated_path": 0, "held_shared_source": 0,
         })
         _, status = run_main(["status", "--run", self.run_dir])
         self.assertEqual(status["instances"][INSTANCE]["completed"], 3)
@@ -1984,32 +2002,81 @@ class WriteLoopTests(unittest.TestCase):
 
     def test_a_followed_write_sends_no_fresh_copy_of_a_repeated_path_the_keys_no_longer_allow(self) -> None:
         # A repeated chunk queued under keys that allowed for it, still in flight when the keys change: --force follows
-        # its id, and sends no fresh copy once it lands, since the keys now read no longer allow for the repeat.
-        self.schema(Limit=["source_url", "section", "name"])
-        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n")
-        run_main(["prepare", "--run", self.run_dir])
-        [held] = [row["id"] for row in ingest.read_jsonl(Path(self.run_dir, "manifest.jsonl")) if row["repeated"]]
-        self.mode("pending")
-        self.write("--chunks", held, "--repeated-paths-keyed", "--sync", "--status-timeout", "1")
-        self.schema(Limit=["source_url", "section"])
-        self.mode("ok")
-        code, report = self.write("--chunks", held, "--force", "--sync")
-        self.assertEqual((code, report["instances"][INSTANCE]["held_repeated_path"]), (1, 1))
-        self.assertEqual(self.calls("--no-wait"), 1)
+        # its id, reports what became of that write, and sends no fresh copy, since the keys now read no longer allow
+        # for the repeat; a followed id too old to look up is reported, and logged, as unknown.
+        for status_mode, followed in (("ok", "completed"), ("status_not_found", "unknown")):
+            with self.subTest(followed):
+                self.setUp()
+                self.schema(Limit=["source_url", "section", "name"])
+                repeated = "# Beta\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n"
+                (self.docs / "beta.md").write_text(repeated)
+                run_main(["prepare", "--run", self.run_dir])
+                manifest = ingest.read_jsonl(Path(self.run_dir, "manifest.jsonl"))
+                [held] = [row["id"] for row in manifest if row["repeated"]]
+                self.mode("pending")
+                self.write("--chunks", held, "--repeated-paths-keyed", "--sync", "--status-timeout", "1")
+                self.schema(Limit=["source_url", "section"])
+                self.mode(status_mode)
+                code, report = self.write("--chunks", held, "--force", "--sync")
+                mine = report["instances"][INSTANCE]
+                self.assertEqual((code, mine[followed], mine["held_repeated_path"]), (1, 1, 1))
+                self.assertEqual(self.calls("--no-wait"), 1)
+                _, status = run_main(["status", "--run", self.run_dir])
+                self.assertEqual(status["instances"][INSTANCE]["pending"], 0)
+                self.tearDown()
 
     def test_a_chunk_that_cannot_be_read_keeps_what_was_written_of_it(self) -> None:
         # A read failure before anything is sent is no attempt at the text: the completed write still stands, so the
-        # same text is not sent again once the file is back.
+        # same text is not sent again once the file is back, a file gone or one holding bytes that are not UTF-8.
         chunk = ingest.read_jsonl(Path(self.run_dir, "manifest.jsonl"))[0]
         self.assertEqual(self.write("--chunks", chunk["id"])[0], 0)
         path = Path(self.run_dir, chunk["file"])
-        path.rename(path.with_suffix(".away"))
-        code, report = self.write("--chunks", chunk["id"], "--force")
-        self.assertEqual((code, report["instances"][INSTANCE]["failed"]), (1, 1))
-        path.with_suffix(".away").rename(path)
-        code, report = self.write("--chunks", chunk["id"])
-        self.assertEqual((code, report["instances"][INSTANCE]["already_written"]), (0, 1))
-        self.assertEqual(self.calls("--no-wait"), 1)
+        original = path.read_bytes()
+        for damage in ("not utf-8", "gone"):
+            with self.subTest(damage):
+                if damage == "gone":
+                    path.unlink()
+                else:
+                    path.write_bytes(b"\xff\xfe" + original)
+                code, report = self.write("--chunks", chunk["id"], "--force")
+                self.assertEqual((code, report["instances"][INSTANCE]["failed"]), (1, 1))
+                path.write_bytes(original)
+                code, report = self.write("--chunks", chunk["id"])
+                self.assertEqual((code, report["instances"][INSTANCE]["already_written"]), (0, 1))
+                self.assertEqual(self.calls("--no-wait"), 1)
+
+    def add_url_pages(self, *pages: tuple[str, str]) -> None:
+        """Pages read from the run directory under the URLs given, beside the local ones."""
+        rows = ingest.read_jsonl(Path(self.run_dir, "pages.jsonl"))
+        for url, text in pages:
+            name = f"url{len(rows)}.md"
+            Path(self.run_dir, name).write_text(text)
+            rows.append({"url": url, "key": ingest.canonical_key(url), "group": "", "title": "", "in_scope": True,
+                         "body_file": name})
+        ingest.write_jsonl(Path(self.run_dir, "pages.jsonl"), rows)
+
+    def test_pages_sharing_a_source_are_held_until_their_collision_is_acknowledged(self) -> None:
+        # An acknowledgement of repeated paths releases no page whose source xmemory reads as another's: those are
+        # held on their own until --shared-sources-keyed, which holds only for the collisions it was given; a page that
+        # joins a collision later is held again.
+        self.add_url_pages(("https://d.example/API", "# Rate limits\n\n## Limits\n\nThe limit is 5.\n"))
+        run_main(["prepare", "--run", self.run_dir])
+        self.assertEqual(self.write("--all", "--repeated-paths-keyed")[0], 0)
+        sent = self.calls("--no-wait")
+        self.add_url_pages(("https://d.example/api", "# Rate limits\n\n## Limits\n\nThe limit is 9.\n"))
+        _, prepared = run_main(["prepare", "--run", self.run_dir])
+        self.assertEqual(len(prepared["shared_sources"]), 1)
+        code, report = self.write("--all")
+        self.assertEqual((code, report["instances"][INSTANCE]["held_shared_source"]), (1, 1))
+        self.assertEqual(self.calls("--no-wait"), sent)
+        _, status = run_main(["status", "--run", self.run_dir])
+        self.assertEqual(status["instances"][INSTANCE]["held_shared_source"], 1)
+        code, report = self.write("--all", "--shared-sources-keyed")
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
+        self.add_url_pages(("https://d.example/Api", "# Rate limits\n\n## Limits\n\nThe limit is 12.\n"))
+        run_main(["prepare", "--run", self.run_dir])
+        code, report = self.write("--all")
+        self.assertEqual((code, report["instances"][INSTANCE]["held_shared_source"]), (1, 1))
 
     def test_force_waits_for_a_write_still_in_flight_then_sends_again(self) -> None:
         self.mode("pending")
