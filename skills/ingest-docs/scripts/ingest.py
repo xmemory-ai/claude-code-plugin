@@ -4,6 +4,7 @@
 # dependencies = [
 #     "beautifulsoup4>=4.12,<5",
 #     "lxml>=5,<7",
+#     "markdown-it-py>=3,<5",
 #     "markdownify>=0.13,<2",
 # ]
 # ///
@@ -14,8 +15,9 @@ bulk work instead: it finds the pages a source offers, normalises them to Markdo
 into section-sized chunks that carry their page, section and source URL, and writes those chunks
 to xmemory instances through ``xmemcli`` - resumably, so a rerun skips what already landed.
 
-Python 3.9+. Markdown sources need nothing beyond the standard library; HTML pages are parsed by
-the locked dependencies declared at the top of this file, which ``uv run`` installs on first use.
+Python 3.9+. Markdown is read by markdown-it-py, a pure-Python CommonMark parser, and HTML pages by
+the other locked dependencies declared at the top of this file; ``uv run`` installs them on first
+use, and without uv, Markdown sources need only markdown-it-py installed.
 Every call to xmemory goes through ``xmemcli``, so the credential stays with the CLI and never
 passes through this script.
 
@@ -49,14 +51,15 @@ import sys
 import threading
 import time
 import traceback
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 MAX_CHARS_DEFAULT = 6000
 # A single code block is never split below this multiple of --max-chars.
@@ -65,6 +68,37 @@ HARD_MAX_FACTOR = 3
 WINDOWS_ARG_LIMIT = 30000
 # How a failed write that may nevertheless have been stored is reported, logged and counted.
 MAY_HAVE_LANDED = "it may have landed - check whether it is stored, then --mark-stored or --resend-unknown"
+# How a refused write's error starts on its way out of `submit`; the rest is the server's message.
+REFUSED = "refused: "
+# What to do about a refused chunk; the report carries it when there is one.
+REFUSED_NEXT = (
+    "nothing of a refused chunk was stored. For each record its refusal names: if the chunk's text states the "
+    "missing key part or field, change the instance's description so extraction states it, then rerun with "
+    "--resend-refused; if the text does not state it, change the description so extraction leaves such a record "
+    "out, then rerun with --resend-refused to store the chunk's other records, and to store that record too, ask "
+    "the user for what is missing and write it by its whole key with `xmemcli --json --instance-id <id> write "
+    "--mutations-file <file>`; if a record would clear a required field, change the description so extraction "
+    "gives that field a value or leaves it out to keep the stored one, then rerun with --resend-refused"
+)
+# What to do about a chunk held for a repeated heading path; the report carries it when there is one.
+REPEATED_PATH_NEXT = (
+    "these chunks hold a heading path their page uses for more than one section, which a key on its section cannot "
+    "tell apart: written as they are, those sections' records would share one key. Key every type keyed on its "
+    "section on a value its records state as well, such as the thing's name, marked required (check the change "
+    "with `xmemcli schema dry-run` first), then rerun with --repeated-paths-keyed, which the run remembers for "
+    "each instance it names, for the keys write read then (while a later write reads other keys, or cannot read "
+    "the schema, these chunks are held again; pass it again once the new keys allow for repeated paths too)"
+)
+# What to do about a chunk held for a source it shares with another page; the report carries it when there is one.
+SHARED_SOURCE_NEXT = (
+    "these chunks come from pages whose Source: lines xmemory may read as one (prepare lists them under "
+    "shared_sources). If two are one page, leave all but one out with --exclude =URL, its exact URL, repeating the "
+    "run's earlier excludes with it since a new --exclude replaces them, and prepare again. Otherwise key every type "
+    "keyed on the source, a page record keyed on its URL included, on a value its records state as well, or make "
+    "the description leave such records out, then rerun with --shared-sources-keyed, which the run remembers for "
+    "the collisions prepare lists then and the keys write reads then: a page that joins a collision later, other "
+    "keys or a schema that cannot be read hold these chunks again"
+)
 # Pause before asking again for a finished write's report, times the attempt.
 REPORT_RETRY_SECONDS = 5
 USER_AGENT = "xmemory-ingest-docs/1.0 (+https://xmemory.ai)"
@@ -147,6 +181,8 @@ class Run:
         self.chunk_dir = self.root / "chunks"
         self.manifest = self.root / "manifest.jsonl"
         self.state = self.root / "state.jsonl"
+        # Each instance a `write` named, and each it told its keys allow for repeated heading paths (`WriteLog`).
+        self.instance_log = self.root / "instances.jsonl"
         self.pilot_dir = self.root / "pilot"
         self.answers = self.root / "answers.jsonl"
 
@@ -745,8 +781,10 @@ def first_heading(text: str) -> str:
 
 
 def matches(page: dict[str, Any], needles: list[str]) -> bool:
+    """Whether a filter names the page: a text its URL, group or title holds, case aside, or `=URL`, the page at exactly
+    that URL alone, so one of two pages whose URLs differ only in case can be named."""
     haystack = " ".join((page.get("url", ""), page.get("group", ""), page.get("title", ""))).lower()
-    return any(n.lower() in haystack for n in needles)
+    return any(n[1:] == page.get("url", "") if n.startswith("=") else n.lower() in haystack for n in needles)
 
 
 def apply_scope(pages: list[dict[str, Any]], include: list[str], exclude: list[str]) -> None:
@@ -825,10 +863,6 @@ def cmd_discover(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------------------------
 
 FENCE_OPEN = re.compile(r"^\s*(`{3,}|~{3,})")
-# A closing run of #s only counts after whitespace, so "## Using C#" keeps its "#".
-HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
-TABLE_LINE = re.compile(r"^\s*\|")
-TABLE_SEPARATOR = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
 # MDX module lines: `import X from "pkg"`, `import "pkg"`, `export const ...`. The quotes keep an
 # ordinary sentence that starts with "import ... from" out of it.
 MDX_IMPORT = re.compile(
@@ -838,10 +872,38 @@ MDX_IMPORT = re.compile(
 
 @dataclass
 class Block:
-    kind: str  # heading | fence | table | text
-    text: str
+    kind: str  # heading | fence | code (indented) | table | text
+    text: str  # as the page writes it; a heading's line or lines have its path line written above them (`assign_paths`)
     level: int = 0
     title: str = ""
+    # A heading's text as the page writes it, anchors and invisible marks aside: what its section is named by.
+    source: str = ""
+    # The heading path in force for this block, outermost first, every heading of the page counted and a heading's own
+    # text last (`assign_paths`): the section the block belongs to.
+    path: tuple[str, ...] = ()
+    # Written by the chunker rather than taken from the page: the path line of the text before the first heading.
+    generated: bool = False
+    # A heading whose own lines hold what reads like a path line (`assign_paths`); other blocks are read per piece.
+    quotes_path: bool = False
+    # The code blocks a list or a quote holds: each one's first line, the line after its last, and its kind (fence or
+    # code), counted in the block's own lines, so cutting the block never cuts them below the hard limit.
+    code: tuple[tuple[int, int, str], ...] = ()
+    # The tables a list or a quote holds, by their first line and the line after their last, in the block's own lines:
+    # a cut after a path line never falls inside one (`cut_at_quoted_lines`).
+    tables: tuple[tuple[int, int], ...] = ()
+
+    @property
+    def opens(self) -> bool:
+        """It introduces the text after it, a heading or the generated path line, so no part ends with it."""
+        return self.kind == "heading" or self.generated
+
+
+def source_heading(raw: str) -> str:
+    """A heading's text as written, so inline code and the like (`` `GET /projects/<project-id>` ``) stay whole, inner
+    spaces included; only a trailing anchor (`{#id}`), a pilcrow and invisible marks go, and the lines of a heading
+    written over several are joined by a space."""
+    text = " ".join(line.strip() for line in INVISIBLE.sub("", raw).split("\n"))
+    return re.sub(r"\{#[^}]*\}\s*$", "", re.sub(r"\s*\u00b6\s*$", "", text)).strip()
 
 
 def clean_heading(raw: str) -> str:
@@ -852,61 +914,86 @@ def clean_heading(raw: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+@functools.lru_cache(maxsize=1)
+def markdown_parser() -> Any:
+    """CommonMark with GitHub's tables (markdown-it-py, a locked dependency `uv run` installs)."""
+    try:
+        from markdown_it import MarkdownIt
+    except ImportError as exc:
+        raise RuntimeError("Markdown pages need the script's parser library: run the script with `uv run`") from exc
+    return MarkdownIt("commonmark").enable("table")
+
+
+# The kind of block each CommonMark block is to chunking; any other top-level one (a paragraph, list, quote, rule or
+# HTML) is text, but for an HTML `<pre>` block, which is code.
+BLOCK_KINDS = {"heading_open": "heading", "fence": "fence", "code_block": "code", "table_open": "table"}
+PRE_BLOCK = re.compile(r"\s*<pre[\s>]", re.I)
+
+
+def code_kind(token: Any) -> str:
+    """`fence` or `code` for a block of code (fenced, indented, or an HTML `<pre>` block), else ''."""
+    if token.type in ("fence", "code_block"):
+        return BLOCK_KINDS[token.type]
+    return "code" if token.type == "html_block" and PRE_BLOCK.match(token.content) else ""
+
+
+def inner_tokens(tokens: list[Any], index: int) -> Iterator[Any]:
+    """The tokens inside the top-level block opened at ``index``, walked by position so a page of many blocks is read
+    in one pass."""
+    position = index + 1
+    while position < len(tokens) and tokens[position].level > 0:
+        yield tokens[position]
+        position += 1
+
+
 def parse_blocks(markdown: str) -> list[Block]:
-    """Split Markdown into headings, fenced code, tables and text runs, fence-aware."""
+    """Split Markdown into its top-level blocks as CommonMark reads them: headings (ATX and Setext), code (fenced,
+    indented or `<pre>`), tables and text, a list or a quote noting the code blocks inside it. Each block is its
+    source lines as the page writes them, so nothing a block holds is rewritten or dropped; a line no block takes (a
+    link reference definition) stays as text where it stands."""
     lines = markdown.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    tokens = markdown_parser().parse("\n".join(lines))
     blocks: list[Block] = []
-    paragraph: list[str] = []
 
-    def flush() -> None:
-        if paragraph:
-            text = "\n".join(paragraph).strip("\n")
-            if text.strip():
-                blocks.append(Block("text", text))
-            paragraph.clear()
+    def text_lines(start: int, end: int) -> None:
+        run: list[str] = []
+        for line in [*lines[start:end], ""]:
+            if line.strip():
+                run.append(line)
+            elif run:
+                blocks.append(Block("text", "\n".join(run)))
+                run = []
 
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        fence = FENCE_OPEN.match(line)
-        if fence:
-            flush()
-            marker = fence.group(1)
-            closing = re.compile(r"^\s*" + re.escape(marker[0]) + "{" + str(len(marker)) + r",}\s*$")
-            j = i + 1
-            while j < len(lines) and not closing.match(lines[j]):
-                j += 1
-            blocks.append(Block("fence", "\n".join(lines[i : j + 1])))
-            i = j + 1
+    taken = 0
+    for i, token in enumerate(tokens):
+        if token.level != 0 or token.nesting == -1 or token.map is None:
             continue
-        heading = HEADING.match(line)
-        if heading:
-            flush()
-            blocks.append(Block("heading", line.strip(), len(heading.group(1)), clean_heading(heading.group(2))))
-            i += 1
+        start, end = token.map
+        text_lines(taken, start)
+        taken = max(taken, end)
+        source = lines[start:end]
+        while source and not source[-1].strip():
+            source.pop()
+        if not source:
             continue
-        if "|" in line and i + 1 < len(lines) and "|" in lines[i + 1] and TABLE_SEPARATOR.match(lines[i + 1]):
-            flush()
-            j = i
-            while j < len(lines) and lines[j].strip() and "|" in lines[j]:
-                j += 1
-            blocks.append(Block("table", "\n".join(lines[i:j])))
-            i = j
-            continue
-        if TABLE_LINE.match(line):
-            flush()
-            j = i
-            while j < len(lines) and TABLE_LINE.match(lines[j]):
-                j += 1
-            blocks.append(Block("table", "\n".join(lines[i:j])))
-            i = j
-            continue
-        if not line.strip():
-            flush()
+        kind = BLOCK_KINDS.get(token.type) or code_kind(token) or "text"
+        if kind == "heading":
+            inline = tokens[i + 1].content
+            blocks.append(Block("heading", "\n".join(source), int(token.tag[1:]), clean_heading(inline),
+                                source_heading(inline)))
         else:
-            paragraph.append(line)
-        i += 1
-    flush()
+            inner = list(inner_tokens(tokens, i))
+            code = tuple(
+                (t.map[0] - start, min(t.map[1], start + len(source)) - start, code_kind(t))
+                for t in inner if code_kind(t) and t.map is not None
+            )
+            tables = tuple(
+                (t.map[0] - start, min(t.map[1], start + len(source)) - start)
+                for t in inner if t.type == "table_open" and t.map is not None
+            )
+            nested = kind == "text"
+            blocks.append(Block(kind, "\n".join(source), code=code if nested else (), tables=tables if nested else ()))
+    text_lines(taken, len(lines))
     return blocks
 
 
@@ -948,7 +1035,8 @@ def normalise(markdown: str) -> tuple[str, str]:
         blank = blank + 1 if not line.strip() else 0
         if blank < 2:
             kept.append(line)
-    return "\n".join(kept).strip() + "\n", title
+    # Blank lines go from both ends; the first line keeps its indentation, so indented code opening a page stays code.
+    return re.sub(r"\A(?:[ \t]*\n)+", "", "\n".join(kept)).rstrip() + "\n", title
 
 
 def join_blocks(blocks: list[Block]) -> str:
@@ -964,6 +1052,8 @@ class Unit:
     path: list[str]
     blocks: list[Block]
     part: tuple[int, int] | None = None
+    # For a part of a split section, the heading path of the block it starts with (`split_unit`).
+    trail: list[str] | None = None
 
     @property
     def length(self) -> int:
@@ -995,8 +1085,11 @@ def expand_oversize(blocks: list[Block], max_chars: int) -> list[Block]:
     """Break single blocks that cannot fit.
 
     A table is cut between rows with its header repeated. A code block stays whole up to
-    HARD_MAX_FACTOR x max_chars and is cut between lines beyond that. A single row or line longer
-    than that is cut mid-line: the last resort that keeps every write a sendable size.
+    HARD_MAX_FACTOR x max_chars and is cut between lines beyond that, a fenced one with its fence
+    lines around each piece; so does a code block inside a list or a quote, which is cut around
+    the code it holds. A single row or line longer than that is cut mid-line: the last resort that
+    keeps every write a sendable size. Each piece keeps the heading path of the block it was cut
+    from.
     """
     hard_max = max_chars * HARD_MAX_FACTOR
     out: list[Block] = []
@@ -1005,39 +1098,81 @@ def expand_oversize(blocks: list[Block], max_chars: int) -> list[Block]:
             out.append(block)
         elif block.kind == "table":
             lines = block.text.split("\n")
-            header = lines[:2] if len(lines) > 1 and TABLE_SEPARATOR.match(lines[1]) else lines[:1]
+            # The parser opens a table only on its header row and the delimiter row below it, whatever their dashes.
+            header = lines[:2]
             body: list[str] = []
             for row in lines[len(header):]:
                 body.extend(slices(row, max_chars) if len(row) > max_chars else [row])
             piece: list[str] = []
             for row in body:
                 if piece and len("\n".join(header + piece + [row])) > max_chars:
-                    out.append(Block("table", "\n".join(header + piece)))
+                    out.append(replace(block, text="\n".join(header + piece)))
                     piece = []
                 piece.append(row)
             if piece or not body:
-                out.append(Block("table", "\n".join(header + piece)))
+                out.append(replace(block, text="\n".join(header + piece)))
         elif block.kind == "fence":
             if len(block.text) <= hard_max:
                 out.append(block)
                 continue
             lines = block.text.split("\n")
-            opener, closer = lines[0], lines[-1] if len(lines) > 1 else lines[0]
+            opener, closer, code_lines = fence_parts(lines)
             inner: list[str] = []
-            for code_line in lines[1:-1] if len(lines) > 2 else []:
+            for code_line in code_lines:
                 inner.extend(slices(code_line, hard_max // 2) if len(code_line) > hard_max // 2 else [code_line])
             piece = []
             for code_line in inner:
                 if piece and len("\n".join([opener] + piece + [code_line, closer])) > hard_max:
-                    out.append(Block("fence", "\n".join([opener] + piece + [closer])))
+                    out.append(replace(block, text="\n".join([opener] + piece + [closer])))
                     piece = []
                 piece.append(code_line)
-            out.append(Block("fence", "\n".join([opener] + piece + [closer])))
+            out.append(replace(block, text="\n".join([opener] + piece + [closer])))
+        elif block.kind == "code":
+            out.extend(replace(block, text=t) for t in split_text(block.text, hard_max))
+        elif block.kind == "text" and block.code:
+            out.extend(expand_oversize(around_code(block), max_chars))
         elif block.kind == "text":
-            out.extend(Block("text", t) for t in split_text(block.text, max_chars))
+            out.extend(replace(block, text=t) for t in split_text(block.text, max_chars))
         else:
             out.append(block)
     return out
+
+
+def fence_parts(lines: list[str]) -> tuple[str, str, list[str]]:
+    """A fenced code block's opening line, closing line and code lines. A fence the page never closes, which runs to the
+    end of its list item or quote, has no closing line of its own: its pieces close with the opening fence's marks,
+    after the same prefix, so no line of its code is taken for the closing one."""
+    opener = lines[0]
+    # The prefix may hold the list marker of the item the fence opens on (`- ```bash`).
+    fence = re.match(r"^((?:[ \t>]|[-*+][ \t]|\d{1,9}[.)][ \t])*)(`{3,}|~{3,})", opener)
+    if fence is None:
+        return opener, lines[-1] if len(lines) > 1 else opener, lines[1:-1]
+    marks = fence.group(2)
+    closing = r"[\s>]*" + re.escape(marks[0]) + "{" + str(len(marks)) + r",}\s*"
+    closes = len(lines) > 1 and re.fullmatch(closing, lines[-1])
+    # A closing line stands inside the item, as indented as its text: a list marker reads as spaces of its width.
+    indent = re.sub(r"[-*+]|\d{1,9}[.)]", lambda m: " " * len(m.group()), fence.group(1))
+    return (opener, lines[-1], lines[1:-1]) if closes else (opener, indent + marks, lines[1:])
+
+
+def around_code(block: Block) -> list[Block]:
+    """A list or a quote too long for one chunk, as the stretches of text between the code blocks it holds and those
+    code blocks, each as a block of its own kind; a stretch with nothing but blank or quote-marker lines is left out."""
+    lines = block.text.split("\n")
+    pieces: list[Block] = []
+    at = 0
+    for start, end, kind in [*block.code, (len(lines), len(lines), "")]:
+        text = lines[at:start]
+        while text and re.fullmatch(r"[\s>]*", text[0]):
+            text.pop(0)
+        while text and re.fullmatch(r"[\s>]*", text[-1]):
+            text.pop()
+        if text:
+            pieces.append(replace(block, text="\n".join(text), code=()))
+        if kind:
+            pieces.append(replace(block, kind=kind, text="\n".join(lines[start:end]), code=()))
+        at = max(at, end)
+    return pieces
 
 
 def split_text(text: str, max_chars: int) -> list[str]:
@@ -1068,11 +1203,11 @@ def pack_blocks(blocks: list[Block], max_chars: int) -> list[list[Block]]:
     parts: list[list[Block]] = []
     current: list[Block] = []
     for block in expand_oversize(blocks, max_chars):
-        only_headings = all(b.kind == "heading" for b in current)
+        only_headings = all(b.opens for b in current)
         if current and not only_headings and blocks_length(current + [block]) > max_chars:
             carry: list[Block] = []
-            # A heading never ends a part: it moves on with the text it introduces.
-            while len(current) > 1 and current[-1].kind == "heading":
+            # A heading, or a path line, never ends a part: it moves on with the text it introduces.
+            while len(current) > 1 and current[-1].opens:
                 carry.insert(0, current.pop())
             parts.append(current)
             current = carry
@@ -1083,36 +1218,35 @@ def pack_blocks(blocks: list[Block], max_chars: int) -> list[list[Block]]:
 
 
 def page_units(blocks: list[Block], max_chars: int) -> list[Unit]:
-    levels = sorted({b.level for b in blocks if b.kind == "heading"})
-    if not levels:
-        return split_unit(Unit([], blocks), max_chars)
-    top = levels[0]
-    below = [lv for lv in levels if lv > top]
-    units: list[Unit] = []
-    for head, section in split_on(blocks, top):
-        path = [head.title] if head is not None else []
+    """The page's sections as units: a section that fits is one, one that does not is split at the next heading level
+    below it, and one with no heading below it is cut into parts (`split_unit`)."""
+
+    def units_of(section: list[Block], path: list[str], levels: list[int]) -> list[Unit]:
         unit = Unit(path, section)
-        if unit.length <= max_chars or not below:
-            units.extend(split_unit(unit, max_chars))
-            continue
-        for sub_head, sub_blocks in split_on(section, below[0]):
-            sub_path = path + [sub_head.title] if sub_head is not None and sub_head is not head else path
-            units.extend(split_unit(Unit(sub_path, sub_blocks), max_chars))
+        if unit.length <= max_chars or not levels:
+            return split_unit(unit, max_chars)
+        return [
+            piece
+            for head, group in split_on(section, levels[0])
+            for piece in units_of(group, list(head.path) if head is not None else path, levels[1:])
+        ]
+
+    units = units_of(blocks, [], sorted({b.level for b in blocks if b.kind == "heading"}))
     # A section that is only its heading (its content all sits in subsections) rides along with
     # the next unit rather than becoming a chunk of its own.
     merged: list[Unit] = []
     pending: list[Block] = []
     for unit in units:
-        if all(b.kind == "heading" for b in unit.blocks):
+        if all(b.opens for b in unit.blocks):
             pending.extend(unit.blocks)
             continue
         if pending:
-            unit = Unit(unit.path, pending + unit.blocks, unit.part)
+            unit = Unit(unit.path, pending + unit.blocks, unit.part, unit.trail)
             pending = []
         merged.append(unit)
     if pending and merged:
         last = merged[-1]
-        merged[-1] = Unit(last.path, last.blocks + pending, last.part)
+        merged[-1] = Unit(last.path, last.blocks + pending, last.part, last.trail)
     elif pending:
         merged.append(Unit([], pending))
     return merged
@@ -1124,10 +1258,21 @@ def split_unit(unit: Unit, max_chars: int) -> list[Unit]:
     parts = pack_blocks(unit.blocks, max_chars)
     if len(parts) == 1:
         return [Unit(unit.path, parts[0])]
-    return [Unit(unit.path, part, (i + 1, len(parts))) for i, part in enumerate(parts)]
+    # Each part's breadcrumb is the heading path of the block it starts with.
+    return [Unit(unit.path, part, (i + 1, len(parts)), list(part[0].path)) for i, part in enumerate(parts)]
 
 
 def section_label(units: list[Unit]) -> str:
+    if len(units) == 1 and units[0].part is not None and units[0].part[0] > 1:
+        # A later part starts inside its section: its breadcrumb is the whole path of headings above its first
+        # block, which its text may not repeat.
+        k, n = units[0].part
+        trail = units[0].trail if units[0].trail is not None else units[0].path
+        return f"{' > '.join(trail)} (part {k} of {n})".strip()
+    if not units[0].path:
+        # Text before the page's first heading is under no heading, whatever section is packed after it: the
+        # breadcrumb names none, its path line names it (INTRO_PATH), and each section after it names its own.
+        return f"(part {units[0].part[0]} of {units[0].part[1]})" if len(units) == 1 and units[0].part else ""
     paths = [u.path for u in units if u.path]
     if not paths:
         label = ""
@@ -1193,25 +1338,320 @@ def pack_units(units: list[Unit], max_chars: int) -> list[list[Unit]]:
     return groups
 
 
-def chunk_page(markdown: str, title_hint: str, max_chars: int) -> tuple[str, list[tuple[str, str]]]:
-    """Return the page title and its chunks as (section label, body)."""
+# A Latin letter Unicode decomposition leaves whole (with a stroke or a hook, a small capital, a ligature) is read as
+# the letters its name gives: `LATIN SMALL LETTER L WITH STROKE` as `l`, `LATIN CAPITAL LETTER AE` as `ae`.
+LATIN_LETTER = re.compile(
+    r"LATIN (?:SMALL |CAPITAL )?(?:LETTER|LIGATURE) (?:SMALL CAPITAL |CAPITAL |SMALL )?"
+    r"(?:(?:DOTLESS|TURNED|REVERSED|OPEN|SCRIPT|INSULAR|BROKEN|BARRED|CLOSED|LONG|SIDEWAYS|STRETCHED|TAILLESS|VOICED"
+    r"|MIDDLE-WELSH|VISIGOTHIC|DOUBLE|LENIS|FLATTENED) )*([A-Z]{1,2})(?= |$)"
+)
+# The letters and signs xmemory's key matching reads as other letters where neither decomposition nor the name says so
+# (`Þ` as `th`, `©` as `(C)`), from PostgreSQL's unaccent rules.
+MATCH_LETTERS = {
+    "©": "c", "®": "r", "Ð": "d", "Þ": "th", "ð": "d", "þ": "th", "ĸ": "q",
+    "Ŋ": "n", "ŋ": "n", "Ɖ": "d", "Ɩ": "i", "Ʀ": "r", "ɧ": "h", "ᴆ": "d", "ᵻ": "i",
+    "ᵾ": "u", "₠": "ce", "₢": "cr", "₣": "fr", "₤": "l", "₧": "pts", "₹": "rs",
+    "₺": "tl", "℗": "p", "℘": "p", "℞": "rx", "Ꝥ": "th", "ꝥ": "th",
+    "Ꝧ": "th", "ꝧ": "th", "ꝱ": "d", "ꝲ": "l", "ꝳ": "m", "ꝴ": "n", "ꝵ": "r",
+    "ꝶ": "r", "ꝷ": "t", "꟱": "s", "ꟲ": "c", "ꟳ": "f", "ꟴ": "q", "\U000107a5": "q",
+}
+
+
+def _letters(char: str) -> str:
+    """The letters a character stands for: MATCH_LETTERS's, those its Latin letter name gives, or the character."""
+    if char in MATCH_LETTERS:
+        return MATCH_LETTERS[char]
+    named = LATIN_LETTER.match(unicodedata.name(char, ""))
+    return named.group(1).lower() if named else char
+
+
+@functools.lru_cache(maxsize=None)
+def _match_letters(char: str) -> str:
+    """One character as `match_key` reads it: its letters and digits, casefolded, with no mark, space or punctuation.
+    The letters a character stands for are looked up both before casefolding and after, so a capital and its small
+    letter fold alike whichever of the two has the name or the entry."""
+    out: list[str] = []
+    for part in unicodedata.normalize("NFKD", char):
+        if unicodedata.combining(part):
+            continue  # dropped before casefolding, which would read a Greek iota subscript as a letter
+        for folded in unicodedata.normalize("NFKD", _letters(part).casefold()):
+            for c in unicodedata.normalize("NFKD", _letters(folded)):
+                category = unicodedata.category(c)
+                if category[0] == "N":
+                    value = unicodedata.numeric(c, None)
+                    out.append(str(int(value)) if value is not None and value == int(value) else c)
+                elif category[0] == "L" and category != "Lm" and not unicodedata.combining(c):
+                    out.append(c)
+    return "".join(out)
+
+
+def match_key(text: str) -> str:
+    """A section name folded more loosely than xmemory's key matching reads one, `lower(trim(unaccent(name)))`:
+    case, accents and other marks, spacing and punctuation all count for nothing, and a letter counts as the letters
+    its name gives (`Łódź` reads `lodz`, `Timeout½` and `Timeout 1/2` both `timeout12`). Two names xmemory matches as
+    one key fold alike here on PostgreSQL 18 and later; releases before 18 also read the black-letter capital H as
+    `x`, which this reads as `h`. The price is that some names xmemory tells apart (`rate limits`, `rate-limits`) fold
+    alike too."""
+    return "".join(_match_letters(char) for char in text)
+
+
+def source_key(source: str) -> str:
+    """A page's `Source:` line folded at least as loosely as xmemory's key matching reads it,
+    `lower(trim(unaccent(value)))`: by `match_key`, so case, accents, spaces and punctuation count for nothing, the
+    dashes, curly quotes and other signs unaccent rewrites included (`/rate–limits` and `/rate-limits`,
+    `/what’s-new` and `/what's-new`). Sources that differ in punctuation alone (`/v1.10`, `/v11.0`) read alike too,
+    which holds a few pages xmemory would tell apart: the safe side."""
+    return match_key(source)
+
+
+# The line the chunker writes above every heading, at the start of the text before the page's first heading, and at the
+# start of a part that begins inside a section: the section's full heading path, which a heading line alone may not
+# give. A record's section is the path on the nearest such line above it.
+SECTION_PATH = "Section path: "
+# The path of the text before the page's first heading: the same whatever the page's title or headings become.
+INTRO_PATH = "(before any heading)"
+# Written after the path line of each section whose path the page uses more than once: the path does not tell those
+# sections apart.
+REPEATED_PATH_NOTE = "(This heading path appears more than once on this page.)"
+# The name a heading with no text of its own (`#`, `# {#anchor}`) has in a path.
+UNTITLED = "(untitled heading)"
+# The path line's label wherever the page's own text holds it (`readings`), as a phrase of its own: not inside a word
+# (`intersection path:`, `cross-section path:`, `section_path:`), with the rest of its line or cell: the path it names.
+QUOTED_PATH = re.compile(r"(?<![\w-])section\s+path\s*:([^\n|]*)", re.I)
+# How much of a quoted path a report shows: the page's own text, which may run on, is not the agent's to read.
+QUOTED_PATH_SHOWN = 200
+
+
+def readings(text: str) -> tuple[str, str]:
+    """Text as a reader of the write may see its words, two ways: as written, with character references decoded,
+    compatibility forms folded (NFKC: a full-width colon reads as a colon), Unicode spaces (a non-breaking one) as
+    spaces and format characters (a zero-width space) dropped; and the same with its markup gone too (emphasis, code
+    ticks, escapes, HTML tags, a link read as its text). Both are read, since an HTML-like stretch (`n <= 3 ... >`)
+    may hide the label once tags are dropped."""
+    text = unicodedata.normalize("NFKC", html.unescape(text))
+    text = "".join(" " if unicodedata.category(c) == "Zs" else c for c in text if unicodedata.category(c) != "Cf")
+    plain = re.sub(r"\[([^\]\n]*)\]\([^)\n]*\)", r"\1", text)
+    return text, re.sub(r"<[^<>\n]*>|[*_~`\\]", "", plain)
+
+
+def quoted_paths(text: str) -> list[str]:
+    """The paths a piece of the page's own text names in what reads like a path line, the label read case aside and
+    under any markup (`readings`): in a list, a quote, a table cell or a heading's text alike, and wherever in a line
+    it stands, since a piece cut from a long line or paragraph can start right before it."""
+    found: dict[str, str] = {}
+    for reading in readings(text):
+        for m in QUOTED_PATH.finditer(reading):
+            found.setdefault(match_key(m.group(1)), m.group(1).strip())
+    return list(found.values())
+
+
+def shown_path(path: str) -> str:
+    """A path as a report shows it: at most QUOTED_PATH_SHOWN characters."""
+    return path if len(path) <= QUOTED_PATH_SHOWN else path[:QUOTED_PATH_SHOWN].rstrip() + "..."
+
+
+def path_of(block: Block) -> str:
+    """The section a block belongs to, as its path line gives it."""
+    return " > ".join(block.path) if block.path else INTRO_PATH
+
+
+def quotes_a_path(block: Block) -> bool:
+    """Whether this block, a piece of one included, holds what reads like a path line of the page's own text."""
+    if block.generated:
+        return False
+    return block.quotes_path if block.kind == "heading" else bool(quoted_paths(block.text))
+
+
+# An HTML line break, which a reader of the write may take for the end of a line.
+LINE_BREAK = re.compile(r"<br\s*/?>", re.I)
+
+
+def cut_at_quoted_lines(block: Block) -> list[Block]:
+    """A paragraph, list, quote or table cut right after each of its lines, or each HTML line break, that ends what
+    reads like a path line (`quoted_paths`, a label written over two lines included) when more of its text follows, so
+    the section's own path line can be written between them (`assign_paths`). The code it holds is never cut: a label
+    there is code. A table is never cut inside its header, and each later piece of it starts with the header again, its
+    separator line included, so no data row is taken for one. Each piece keeps its section, and the code it holds by its
+    own lines."""
+    if not quoted_paths(block.text):
+        return [block]
+    lines = block.text.split("\n")
+    # Code and the tables a list or a quote holds are cut as a whole: never inside, only after one that holds a label.
+    units = [(start, end) for start, end, _ in block.code] + list(block.tables)
+    in_code = {n for start, end in units for n in range(start, end)}
+    # A table's header row and delimiter row, as the parser opened the table on them.
+    header = lines[:2] if block.kind == "table" else []
+
+    def has_text(text: str) -> bool:
+        return not re.fullmatch(r"[\s>]*", text)
+
+    # The block's text as (line, text) segments: each line, cut after a line break that follows a label in it when more
+    # text follows on the line, but for a table's row, which is cut only whole; each such break is a cut below, so no
+    # piece holds two segments of one line.
+    segments: list[tuple[int, str]] = []
+    for n, line in enumerate(lines):
+        rest = line
+        while n not in in_code and block.kind != "table" and (brk := next(
+            (m for m in LINE_BREAK.finditer(rest) if has_text(rest[m.end():]) and quoted_paths(rest[: m.start()])), None
+        )):
+            segments.append((n, rest[: brk.end()]))
+            rest = rest[brk.end():]
+        segments.append((n, rest))
+    # The last segment with text: a cut needs text after it, not only blank or quote-marker lines.
+    last = max((k for k, (_, text) in enumerate(segments) if has_text(text)), default=-1)
+    # The last line of each code block or nested table that holds what reads like a path line: the cut comes after it.
+    code_quoting = {end - 1 for start, end in units if quoted_paths("\n".join(lines[start:end]))}
+    cuts: list[int] = []
+    for k, (n, text) in enumerate(segments[: max(last, 0)]):
+        prior = segments[k - 1][1] if k else ""
+        if n in in_code:
+            ends_a_label = n in code_quoting
+        else:
+            ends_a_label = bool(quoted_paths(text)) or (
+                bool(quoted_paths(f"{prior}\n{text}")) and not quoted_paths(prior)
+            )
+        if ends_a_label and n >= len(header):
+            cuts.append(k + 1)
+    if not cuts:
+        return [block]
+    pieces: list[Block] = []
+    for begin, end in zip([0, *cuts], [*cuts, len(segments)]):
+        part = segments[begin:end]
+        first = part[0][0]
+        text = "\n".join([*(header if begin else []), *(t for _, t in part)])
+        code = tuple((s - first, e - first, k) for s, e, k in block.code if first <= s and e - first <= len(part))
+        tables = tuple((s - first, e - first) for s, e in block.tables if first <= s and e - first <= len(part))
+        pieces.append(replace(block, text=text, code=code, tables=tables))
+    return pieces
+
+
+def assign_paths(blocks: list[Block]) -> list[str]:
+    """Give every block the heading path in force for it, every heading of the page counted, H1s included, and write
+    each path on a line of its own (SECTION_PATH) above its heading, the heading line left as the page writes it, and
+    above the text before the first heading (INTRO_PATH): a write's text names the full path of each section it
+    holds, however the page is chunked, a record a heading itself introduces sits under its own path, and a heading
+    put above or below a section that takes no heading under it leaves its path as it was. One put between a section
+    and the heading above it, at a level that takes the section under it, gives it a new path, as any edit of its
+    heading path does: a refresh writes its records under the new key, and those under the old one stay.
+
+    A path the page uses for more than one section, compared by `match_key`, keeps its own text and is never numbered,
+    since a number moves when the page changes; each such section carries REPEATED_PATH_NOTE instead. Text of the page
+    that reads like a path line (`quoted_paths`), a heading's own text included, could be taken for one, so the path it
+    names counts as repeated even alone. Returns the repeated paths as the page first writes them."""
+    stack: list[tuple[int, str]] = []
+    for block in blocks:
+        if block.kind == "heading":
+            while stack and stack[-1][0] >= block.level:
+                stack.pop()
+            stack.append((block.level, block.source or block.title or UNTITLED))
+        block.path = tuple(name for _, name in stack)
+    if blocks and blocks[0].kind != "heading":
+        blocks.insert(0, Block("text", "", generated=True))
+    # Each block's paths in page order, each with how often it counts: a section's own once, and each path the page's
+    # text quotes twice, since no section of the page has it alone.
+    named: list[tuple[Block, list[tuple[str, int]]]] = []
+    for block in blocks:
+        quotes = [] if block.generated else quoted_paths(block.text)
+        if block.kind == "heading":
+            block.quotes_path = bool(quotes)
+        own = [(path_of(block), 1)] if block.opens else []
+        named.append((block, own + [(path, 2) for path in quotes]))
+    counts: dict[str, int] = {}
+    for _, paths in named:
+        for path, weight in paths:
+            counts[match_key(path)] = counts.get(match_key(path), 0) + weight
+    repeated: dict[str, str] = {}
+    for block, paths in named:
+        for path, _ in paths:
+            if counts[match_key(path)] > 1:
+                repeated.setdefault(match_key(path), path)
+        if block.opens:
+            line = f"{SECTION_PATH}{path_of(block)}"
+            if counts[match_key(path_of(block))] > 1:
+                line += f"\n{REPEATED_PATH_NOTE}"
+            block.text = f"{line}\n\n{block.text}" if block.text else line
+    # After the page's own text that reads like a path line, a heading's own included, the section's path line is
+    # written again when more of the section follows, so the nearest path line above that text is the section's own
+    # and a record there keeps its section once the chunk is sent. Text of a paragraph, list, quote or table after such
+    # a line within it is cut off first (`cut_at_quoted_lines`), so it gets the line too. It is written after the paths
+    # were counted: being the section's own line again, it repeats nothing.
+    blocks[:] = [
+        piece
+        for block in blocks
+        for piece in (
+            cut_at_quoted_lines(block) if block.kind in ("text", "table") and not block.generated else [block]
+        )
+    ]
+    position = 0
+    while position < len(blocks) - 1:
+        block = blocks[position]
+        if quotes_a_path(block) and not blocks[position + 1].opens:
+            line = f"{SECTION_PATH}{path_of(block)}"
+            if counts[match_key(path_of(block))] > 1:
+                line += f"\n{REPEATED_PATH_NOTE}"
+            blocks.insert(position + 1, Block("text", line, path=block.path, generated=True))
+            position += 1
+        position += 1
+    return list(repeated.values())
+
+
+class Chunk(NamedTuple):
+    label: str  # its `Section:` breadcrumb
+    body: str
+    # It holds a section whose heading path its page uses more than once (`assign_paths`): `write` holds such a chunk
+    # until the instance's keys are said to allow for that.
+    repeated: bool = False
+
+
+def chunk_page(
+    markdown: str, title_hint: str, max_chars: int, repeated: list[str] | None = None
+) -> tuple[str, list[Chunk]]:
+    """Return the page title and its chunks. The heading paths the page repeats (`assign_paths`) are added to
+    ``repeated`` when one is given."""
     text, front_title = normalise(markdown)
     blocks = parse_blocks(text)
-    title = ""
-    headings = [i for i, b in enumerate(blocks) if b.kind == "heading"]
-    h1s = [i for i in headings if blocks[i].level == 1]
-    if headings and len(h1s) == 1 and headings[0] == h1s[0]:
-        title = blocks[h1s[0]].title
-        del blocks[h1s[0]]
+    # A page with one H1 is titled by it, and one with several by the title it is given, its front matter's, or its
+    # first H1's. Every H1 line stays where it is: each heads its own section and opens the path of each heading below
+    # it, so a heading added that takes no section under it leaves every other section's path as it was.
+    h1s = [b for b in blocks if b.kind == "heading" and b.level == 1]
+    title = (h1s[0].source or h1s[0].title) if h1s else ""
+    if len(h1s) > 1:
+        title = title_hint or front_title or title
     title = title or title_hint or front_title
     if not blocks:
         return title, []
+    repeats = assign_paths(blocks)
+    repeated_keys = {match_key(path) for path in repeats}
+
+    def holds_repeat(held: list[Block]) -> bool:
+        # Read per piece: a chunk is held for a quoted path line only when one of its own pieces holds that line.
+        return any(quotes_a_path(b) or match_key(path_of(b)) in repeated_keys for b in held)
+
     if blocks_length(blocks) <= max_chars:
-        return title, [("", join_blocks(blocks))]
+        if repeated is not None:
+            repeated.extend(shown_path(path) for path in repeats)
+        return title, [Chunk("", join_blocks(blocks), holds_repeat(blocks))]
     chunks = []
     for group in pack_units(page_units(blocks, max_chars), max_chars):
-        body = join_blocks([b for unit in group for b in unit.blocks])
-        chunks.append((section_label(group), body))
+        held = [b for unit in group for b in unit.blocks]
+        # A cut through a long line can start a piece with what reads as the label though the page glued it to a word:
+        # that piece holds a quoted path line too, which the report names beside the page's own.
+        # A piece of a quote the page holds shows a prefix of it: only a path no reported one starts with is new.
+        for path in (p for b in held if not b.opens for p in quoted_paths(b.text)):
+            if not any(match_key(r).startswith(match_key(path)) for r in repeats):
+                repeats.append(path)
+        body = join_blocks(held)
+        lead = held[0]
+        if group[0].part is not None and group[0].part[0] > 1 and lead.kind != "heading" and not lead.generated:
+            # A later part starts inside its section, under no path line: it opens with that section's path line, and
+            # the note when the path repeats.
+            opening = f"{SECTION_PATH}{path_of(lead)}"
+            if match_key(path_of(lead)) in repeated_keys:
+                opening += f"\n{REPEATED_PATH_NOTE}"
+            body = f"{opening}\n\n{body}"
+        chunks.append(Chunk(section_label(group), body, holds_repeat(held)))
+    if repeated is not None:
+        repeated.extend(shown_path(path) for path in repeats)
     return title, chunks
 
 
@@ -1303,17 +1743,21 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
     manifest: list[dict[str, Any]] = []
     used_ids: set[str] = set()
     too_long: list[str] = []
+    repeated_pages: list[dict[str, Any]] = []
     empty_pages = 0
     for page in scoped:
         if page["key"] not in bodies:
             continue
         markdown, html_title = bodies[page["key"]]
-        title, sections = chunk_page(markdown, page.get("title") or html_title, max_chars)
+        repeats: list[str] = []
+        title, sections = chunk_page(markdown, page.get("title") or html_title, max_chars, repeated=repeats)
         title = title or html_title or fallback_title(page["url"])
+        if repeats:
+            repeated_pages.append({"url": page["url"], "paths": repeats[:10], "more_paths": max(0, len(repeats) - 10)})
         if not sections:
             empty_pages += 1
             continue
-        for section, body in sections:
+        for section, body, repeated_path in sections:
             chunk_id = short_hash(f"{page['key']}\n{section}")
             suffix = 2
             while chunk_id in used_ids:
@@ -1336,7 +1780,20 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
                 "hash": content_hash(text),
                 "file": f"chunks/{chunk_id}.md",
                 "oversize": len(text) > max_chars + 500,
+                # Holds a heading path its page repeats, as the chunker found it: `write` holds it until the
+                # instance's keys are said to allow for that.
+                "repeated": repeated_path,
             })
+    # Two pages whose `Source:` lines xmemory reads as one give a key on `[source_url, section]` the same value for two
+    # sections of one path: every chunk of such pages is held until the run is told that collision is keyed apart
+    # (--shared-sources-keyed), each by its collision, the pages' URLs, so a page joining it later is held again.
+    by_source: dict[str, dict[str, str]] = {}
+    for row in manifest:
+        by_source.setdefault(source_key(row["url"]), {})[row["page"]] = row["url"]
+    shared = {key: list(pages.values()) for key, pages in by_source.items() if len(pages) > 1}
+    for row in manifest:
+        if source_key(row["url"]) in shared:
+            row.update(shared_source=True, source_group=short_hash("\n".join(sorted(shared[source_key(row["url"])]))))
     for stale in run.chunk_dir.glob("*.md"):
         if stale.stem not in used_ids:
             stale.unlink()
@@ -1360,6 +1817,13 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
         },
         "oversize_chunks": [row["id"] for row in manifest if row["oversize"]][:20],
         "too_long_for_windows": too_long[:20],
+        # Pages that use one heading path for more than one section: a type keyed on its section needs a value its
+        # records state there (SKILL.md, "Keys: settle them in the pilot").
+        "pages_repeating_a_heading_path": len(repeated_pages),
+        "repeated_heading_paths": repeated_pages[:20],
+        # Pages whose `Source:` lines xmemory reads as one (`source_key`): held like a repeated path (SKILL.md, Keys).
+        "pages_sharing_a_source": sum(len(urls) for urls in shared.values()),
+        "shared_sources": [urls[:10] for urls in shared.values()][:20],
         "max_chars": max_chars,
         "manifest": str(run.manifest),
     })
@@ -1569,6 +2033,34 @@ def rejected(result: CliResult) -> bool:
     return status is not None and 400 <= status < 500 and status != 408
 
 
+def write_refusal(doc: Any) -> tuple[str, dict[str, Any]] | None:
+    """A refused write's message and rejection, or None.
+
+    The server refuses a write that leaves out a key part or a required field, or would clear a
+    required field, and stores nothing of it: its error message gives one line per incomplete
+    record with its fix, and its `rejection` holds the same facts as fields. A refused write is held:
+    it is not sent again while its text is unchanged, unless --resend-refused or --force asks, since
+    an unchanged text is likely refused again (a would-clear refusal also depends on what the
+    instance holds). The rejection sits
+    in the error's `details`, on an HTTP error and on a write's status alike, and beside the message
+    in an error document.
+    """
+    if not isinstance(doc, dict):
+        return None
+    error = doc.get("error")
+    holders = [doc]
+    if isinstance(error, dict):
+        holders.append(error)
+        if isinstance(error.get("details"), dict):
+            holders.append(error["details"])
+    for holder in holders:
+        rejection = holder.get("rejection")
+        if isinstance(rejection, dict):
+            message = error.get("message") if isinstance(error, dict) else error
+            return str(message or "the write was refused"), rejection
+    return None
+
+
 # --------------------------------------------------------------------------------------------
 # write
 # --------------------------------------------------------------------------------------------
@@ -1579,15 +2071,23 @@ class Task:
     chunk: dict[str, Any]
     instance: str
     resume_write_id: str | None = None
+    rejection: dict[str, Any] | None = None  # the server's, once it refused the write
+    # A write followed by its id whose chunk is held, the hold's report bucket (held_repeated_path or
+    # held_shared_source): no fresh copy of it is sent.
+    fresh_held: str = ""
 
 
 @dataclass
 class Outcome:
     task: Task
-    status: str  # completed | failed | pending | stopped | skipped
+    status: str  # completed | failed | refused | pending | stopped | skipped
     write_id: str | None = None
     error: str = ""
     pilot: dict[str, Any] | None = None
+    rejection: dict[str, Any] | None = None
+    # A followed write's fresh copy that was not sent, by the hold that kept it (`Task.fresh_held`), beside the
+    # followed write's own outcome.
+    held_fresh: str = ""
 
 
 class Writer:
@@ -1600,26 +2100,29 @@ class Writer:
         self.stop = threading.Event()
         self.stop_reason = ""
         self.lock = threading.Lock()
-        self.pk_cache: dict[str, dict[str, list[str]]] = {}
+        self.pk_cache: dict[str, dict[str, list[str]] | None] = {}
 
-    def log(self, task: Task, status: str, write_id: str | None = None, error: str = "") -> None:
-        row = {
+    def log(
+        self, task: Task, status: str, write_id: str | None = None, error: str = "",
+        rejection: dict[str, Any] | None = None, *, preflight: bool = False,
+    ) -> None:
+        row: dict[str, Any] = {
             "at": now_iso(),
             "instance": task.instance,
             "chunk": task.chunk["id"],
             "hash": task.chunk["hash"],
             "status": status,
         }
+        if preflight:
+            row["preflight"] = True
         if write_id:
             row["write_id"] = write_id
         if error:
             row["error"] = error[:2000]
-        line = json.dumps(row, ensure_ascii=False) + "\n"
+        if rejection is not None:
+            row["rejection"] = rejection
         with self.lock:
-            with self.run.state.open("a", encoding="utf-8") as handle:
-                handle.write(line)
-                handle.flush()
-                os.fsync(handle.fileno())
+            append_log(self.run.state, [row])
 
     def halt(self, reason: str) -> None:
         with self.lock:
@@ -1643,7 +2146,7 @@ class Writer:
         return False
 
     def wait(self, task: Task, write_id: str) -> tuple[str, str]:
-        """Poll one async write to a terminal state: (completed|failed|pending|stopped, error)."""
+        """Poll one async write to a terminal state: (completed|failed|refused|pending|stopped, error)."""
         deadline = time.monotonic() + self.status_timeout
         errors = 0
         while True:
@@ -1667,6 +2170,10 @@ class Writer:
             if state == "completed":
                 return "completed", ""
             if state == "failed":
+                refusal = write_refusal(doc)
+                if refusal is not None:
+                    task.rejection = refusal[1]
+                    return "refused", refusal[0]
                 return "failed", str(doc.get("error_detail") or doc.get("error") or state)
             if state == "not_found":
                 return "not_found", "this write's status is not available"
@@ -1714,6 +2221,10 @@ class Writer:
                 return result, ""
             if self.fatal(result):
                 return None, self.not_sent(task, attempt + 1)
+            refusal = write_refusal(result.doc)
+            if refusal is not None:
+                task.rejection = refusal[1]
+                return None, REFUSED + refusal[0]
             if retryable(result) and attempt < 4:
                 delay = retry_delay(result, attempt)
                 progress(f"[write] {task.chunk['id']} -> {task.instance[:8]}: {result.error}; retrying in {int(delay)}s")
@@ -1741,25 +2252,43 @@ class Writer:
                 self.log(task, "pending" if state == "pending" else "queued", write_id, error)
                 return Outcome(task, state, write_id, error)
             # Under --force the earlier copy is only waited for, so two never run at once; the
-            # chunk is then sent again below, and the report is the new write's.
+            # chunk is then sent again below, and the report is the new write's. A fresh copy of a chunk held for a
+            # repeated path or a shared source (`Task.fresh_held`) is not sent: the report is the followed write's, with
+            # the copy held beside it.
+            held = task.fresh_held
             if state == "completed":
                 self.log(task, "completed", write_id)
-                if not self.force:
+                if not self.force or held:
                     pilot = self.report(task, functools.partial(self.completed_write, task, write_id)) if self.sync else None
-                    return Outcome(task, "completed", write_id, pilot=pilot)
+                    return Outcome(task, "completed", write_id, pilot=pilot, held_fresh=held if self.force else "")
+            elif state == "refused":
+                # Nothing of it was stored, and it is held: sent again only under --force or
+                # --resend-refused, once what the rejection names is fixed.
+                self.log(task, "refused", write_id, error, task.rejection)
+                if not self.force or held:
+                    return Outcome(task, "refused", write_id, error, rejection=task.rejection,
+                                   held_fresh=held if self.force else "")
             elif state == "not_found":
-                if not self.force:
+                if not self.force or held:
                     # A write's status can be looked up for a limited time, so one sent long ago
                     # whose status is gone has most likely landed. Sending it again would be a
                     # second copy; --force sends it anyway.
                     error = ("this write is too old to look up; it most likely landed "
                              "(check whether it is stored, then --mark-stored or --resend-unknown)")
                     self.log(task, "unknown", write_id, error)
-                    return Outcome(task, "unknown", write_id, error)
+                    return Outcome(task, "unknown", write_id, error, held_fresh=held if self.force else "")
             else:
                 self.log(task, "failed", write_id, error)
+                if held:
+                    return Outcome(task, "failed", write_id, error, held_fresh=held)
         # The text sent is what the log records, so a chunk rewritten mid-run is not mistaken for sent.
-        text = (self.run.root / task.chunk["file"]).read_text(encoding="utf-8")
+        try:
+            text = (self.run.root / task.chunk["file"]).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            # Nothing was sent: an attempt of its own, so what an earlier one wrote or was refused still stands.
+            error = f"could not read the chunk: {exc}"
+            self.log(task, "failed", error=error, preflight=True)
+            return Outcome(task, "failed", error=error)
         task.chunk = dict(task.chunk, hash=content_hash(text))
         last_error = ""
         for round_ in range(2):
@@ -1770,6 +2299,10 @@ class Writer:
                 if error.startswith(MAY_HAVE_LANDED):
                     self.log(task, "unknown", error=error)
                     return Outcome(task, "unknown", error=error)
+                if error.startswith(REFUSED):
+                    error = error[len(REFUSED):]
+                    self.log(task, "refused", error=error, rejection=task.rejection)
+                    return Outcome(task, "refused", error=error, rejection=task.rejection)
                 last_error = error
                 break
             doc = result.doc if isinstance(result.doc, dict) else {}
@@ -1793,6 +2326,10 @@ class Writer:
                 return Outcome(task, "pending", write_id, error)
             if state == "stopped":
                 return Outcome(task, "stopped", write_id)
+            if state == "refused":
+                # Held: not sent again while its text is unchanged, unless asked to.
+                self.log(task, "refused", write_id, error, task.rejection)
+                return Outcome(task, "refused", write_id, error, rejection=task.rejection)
             self.log(task, "failed", write_id, error)
             last_error = error
             if round_ == 0:
@@ -1802,21 +2339,25 @@ class Writer:
 
     # -- pilot ---------------------------------------------------------------------------
 
-    def primary_keys(self, instance: str) -> dict[str, list[str]]:
+    def key_definitions(self, instance: str) -> dict[str, list[str]] | None:
+        """Each object's primary key in the instance's schema, or None when the schema cannot be read."""
         with self.lock:
             if instance in self.pk_cache:
                 return self.pk_cache[instance]
-        keys: dict[str, list[str]] = {}
         result = self.cli.run(["schema", "get", instance], timeout=60)
         schema: Any = result.doc if isinstance(result.doc, dict) else {}
         schema = schema.get("data_schema", schema)
         objects = schema.get("objects") if isinstance(schema, dict) else None
-        for name, obj in (objects.items() if isinstance(objects, dict) else []):
-            if isinstance(obj, dict) and isinstance(obj.get("primary_key"), list):
-                keys[name] = [str(k) for k in obj["primary_key"]]
+        keys = None if not isinstance(objects, dict) else {
+            name: [str(k) for k in obj["primary_key"]]
+            for name, obj in objects.items() if isinstance(obj, dict) and isinstance(obj.get("primary_key"), list)
+        }
         with self.lock:
             self.pk_cache[instance] = keys
         return keys
+
+    def primary_keys(self, instance: str) -> dict[str, list[str]]:
+        return self.key_definitions(instance) or {}
 
     def tokens_used(self, trace_id: str) -> tuple[float | None, str]:
         """The xmemory tokens one write used, from its trace: (tokens, error).
@@ -2041,59 +2582,200 @@ def summarise_changes(changes: Any, primary_keys: dict[str, list[str]]) -> dict[
     }
 
 
-def state_by_instance(run: Run) -> dict[str, dict[str, dict[str, Any]]]:
-    """Last log row per (instance, chunk id): the version of each chunk the instance last received.
+# The outcomes after which a write may be stored, or is: the newest attempt with one of them is what the instance holds.
+MAY_HOLD = ("completed", "queued", "pending", "sending", "unknown")
+# The rows of the instance log (`Run.instance_log`): a `write` that named the instance, a `write
+# --repeated-paths-keyed` that told the run the instance's keys allow for repeated heading paths, and a `write
+# --shared-sources-keyed` that told it they keep apart the pages of each shared source then listed (`groups`). Each
+# carries the instance's key definitions as that write read them (`keys`, null when the schema could not be read), if it
+# read them.
+NAMED = "named"
+REPEATS_KEYED = "repeated_paths_keyed"
+SHARED_KEYED = "shared_sources_keyed"
 
-    Keyed by chunk, not by text: a section changed and then changed back must be written again,
-    because the instance now holds what the version in between said.
+
+def keys_text(keys: dict[str, list[str]] | None) -> str | None:
+    """Key definitions in one spelling, objects and each key's fields in order, so equal definitions compare equal."""
+    return None if keys is None else json.dumps({name: sorted(fields) for name, fields in keys.items()}, sort_keys=True)
+
+
+@dataclass(eq=False)
+class Attempt:
+    """One send of one text of a chunk to one instance, from the row logged as it left to the newest row about it."""
+
+    hash: str
+    row: dict[str, Any]
+    write_id: str | None = None
+
+    @property
+    def status(self) -> str:
+        return self.row["status"]
+
+
+@dataclass
+class ChunkState:
+    """Where one instance stands with the current text of one chunk (`WriteLog.state`)."""
+
+    name: str  # completed | pending | unknown | refused | failed | outdated | not_written
+    attempt: Attempt | None = None  # the attempt that decides it
+    refused_since: bool = False  # completed, then a rewrite of the same text was refused
+
+
+class WriteLog:
+    """The run's logs read back, for `write`, `status` and `--mark-stored` alike: each instance's attempts at each
+    chunk, in the order they were sent (`Run.state`), the instances a `write` named and those whose keys allow for
+    repeated heading paths (`Run.instance_log`): told so under key definitions that are still the newest a write read.
+
+    A row belongs to the attempt that sent its write: one with a write id to the attempt with that id, or to the newest
+    attempt of its text still being sent; one without to the newest attempt of its text. Anything else starts one.
     """
+
+    def __init__(self, run: Run) -> None:
+        self.attempts: dict[tuple[str, str], list[Attempt]] = {}
+        self.instances: list[str] = []
+        # The newest key definitions a write read for each instance, and those each was told allow for repeats under:
+        # told under definitions changed since, or unread, the run counts that for nothing.
+        keys: dict[str, str | None] = {}
+        told: dict[str, set[str | None]] = {}
+        shared: list[tuple[str, str | None, list[str]]] = []
+        # An instance id is read in one spelling, so rows a run logged under another are the same instance's.
+        for row in read_jsonl(run.instance_log):
+            instance = row["instance"].lower()
+            self.name(instance)
+            if "keys" in row:
+                keys[instance] = keys_text(row["keys"])
+            if row["status"] == REPEATS_KEYED:
+                told.setdefault(instance, set()).add(keys_text(row.get("keys")))
+            if row["status"] == SHARED_KEYED:
+                shared.append((instance, keys_text(row.get("keys")), list(row.get("groups") or [])))
+        self.repeats_keyed = {
+            instance for instance, under in told.items()
+            if keys.get(instance) is not None and keys.get(instance) in under
+        }
+        # The shared sources each instance was told its keys keep apart, by collision, under the keys it reads now.
+        self.shared_keyed: dict[str, set[str]] = {}
+        for instance, under, groups in shared:
+            if under is not None and keys.get(instance) == under:
+                self.shared_keyed.setdefault(instance, set()).update(groups)
+        for row in read_jsonl(run.state):
+            self.add({**row, "instance": row["instance"].lower()})
+
+    def name(self, instance: str) -> None:
+        if instance not in self.instances:
+            self.instances.append(instance)
+
+    def add(self, row: dict[str, Any]) -> None:
+        self.name(row["instance"])
+        attempts = self.attempts.setdefault((row["instance"], row["chunk"]), [])
+        # A failure before anything was sent (`preflight`) is an attempt of its own, so it ends none that was sent.
+        attempt = None if row["status"] == "sending" or row.get("preflight") else self._attempt_of(attempts, row)
+        if attempt is None:
+            attempts.append(Attempt(row["hash"], row, row.get("write_id")))
+            return
+        attempt.row = row
+        attempt.write_id = row.get("write_id") or attempt.write_id
+
+    @staticmethod
+    def _attempt_of(attempts: list[Attempt], row: dict[str, Any]) -> Attempt | None:
+        write_id = row.get("write_id")
+        if write_id:
+            known = next((a for a in reversed(attempts) if a.write_id == write_id), None)
+            if known is not None:
+                return known
+        newest = next((a for a in reversed(attempts) if a.hash == row["hash"]), None)
+        if write_id and newest is not None and (newest.write_id is not None or newest.status != "sending"):
+            return None  # an id no attempt of this text was given as it left
+        return newest
+
+    def state(self, instance: str, chunk: str, text_hash: str) -> ChunkState:
+        """Where `instance` stands with the text `text_hash` of `chunk`, the newest attempt deciding.
+
+        The newest attempt that may have been stored is what the instance holds: this text (`completed`, `pending` while
+        in flight, `unknown` when it may have landed), or another, so this text is due. A write that certainly did not
+        land, failed, refused or never sent, leaves the instance holding what it held. A failed attempt says nothing of
+        the text either, so a refusal of it before still stands: the text is `refused` until it is sent again.
+        """
+        tried = [a for a in self.attempts.get((instance, chunk), []) if a.status != "not_sent"]
+        held = next((a for a in reversed(tried) if a.status in MAY_HOLD), None)
+        mine = [a for a in tried if a.hash == text_hash]
+        if held is not None and held.hash == text_hash:
+            if held.status == "completed":
+                later = mine[mine.index(held) + 1 :]
+                return ChunkState("completed", held, refused_since=any(a.status == "refused" for a in later))
+            return ChunkState("pending" if held.status in ("queued", "pending") and held.write_id else "unknown", held)
+        news = [a for a in mine if a.status != "failed"]
+        if news and news[-1].status == "refused":
+            return ChunkState("refused", news[-1])
+        if mine and mine[-1].status == "failed":
+            return ChunkState("failed", mine[-1])
+        return ChunkState("outdated" if tried else "not_written")
+
+
+def next_step(
+    state: ChunkState, repeated: bool, repeats_keyed: bool, *, force: bool = False, resend_refused: bool = False,
+    resend_unknown: bool = False, shared_held: bool = False,
+) -> str:
+    """What `write` does with a chunk for one instance, and what `status` counts it as (asked with no flags):
+
+    `follow` its write in flight by its id, even under --force, since a second copy beside it would land with its id
+    lost; `skip` it, already written; hold it, `hold_refused` until --resend-refused or --force, `hold_unknown` until a
+    check (--mark-stored, --resend-unknown or --force), `hold_repeated` while its page repeats a heading path and the
+    instance's keys are not said to allow for that, `hold_shared` while its page shares its source with another and the
+    instance's keys are not said to keep that collision apart (`shared_held`); or `send` it.
+    """
+    if state.name == "pending":
+        return "follow"
+    if state.name == "completed" and not force and not (resend_refused and state.refused_since):
+        return "skip"
+    if state.name == "refused" and not (force or resend_refused):
+        return "hold_refused"
+    if state.name == "unknown" and not (force or resend_unknown):
+        return "hold_unknown"
+    if repeated and not repeats_keyed:
+        return "hold_repeated"
+    if shared_held:
+        return "hold_shared"
+    return "send"
+
+
+def shared_held(chunk: dict[str, Any], instance: str, log: WriteLog) -> bool:
+    """Whether a chunk of a page that shares its source with another is held for `instance`: until the run is told,
+    under the keys it reads now, that they keep this collision, these very pages, apart."""
+    return bool(chunk.get("shared_source")) and chunk.get("source_group") not in log.shared_keyed.get(instance, set())
+
+
+def append_log(path: Path, rows: list[dict[str, Any]]) -> None:
+    """Append rows to a log, one JSON line each, and sync it. A last line a stopped run cut short is ended first, so
+    the first row appended stays a line of its own rather than joining the broken one, which `read_jsonl` skips."""
+    text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+    with path.open("a+b") as handle:
+        if handle.seek(0, os.SEEK_END):
+            handle.seek(-1, os.SEEK_END)
+            if handle.read(1) != b"\n":
+                text = "\n" + text
+        handle.write(text.encode("utf-8"))
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def state_by_instance(run: Run) -> dict[str, dict[str, dict[str, Any]]]:
+    """Per instance and chunk, the log row that says what the instance holds of it: the newest attempt that may have
+    been stored when it completed, else the newest attempt (`WriteLog`)."""
     latest: dict[str, dict[str, dict[str, Any]]] = {}
-    # A `sending` row is logged before a write leaves; a run killed at that moment leaves it as the
-    # last row, and it reads as `unknown`. A send that certainly did not land puts the chunk back
-    # as it was before it.
-    before_sending: dict[tuple[str, str], tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
-    # The version each instance is known to hold, while no other version may have landed since: a
-    # failed rewrite of it does not undo that.
-    stored: dict[tuple[str, str], dict[str, Any]] = {}
-    for row in read_jsonl(run.state):
-        rows = latest.setdefault(row["instance"], {})
-        key = (row["instance"], row["chunk"])
-        if row["status"] == "sending":
-            before_sending[key] = (rows.get(row["chunk"]), stored.get(key))
-            if stored.get(key, {}).get("hash") != row["hash"]:
-                stored.pop(key, None)  # another version is on its way: what is held may change
-            rows[row["chunk"]] = row
-            continue
-        if key in before_sending:
-            earlier, earlier_stored = before_sending.pop(key)
-            if row["status"] in ("failed", "not_sent"):
-                if earlier is None:
-                    rows.pop(row["chunk"], None)
-                else:
-                    rows[row["chunk"]] = earlier
-                if earlier_stored is not None:
-                    stored[key] = earlier_stored
-        if row["status"] == "not_sent":
-            continue
-        earlier = rows.get(row["chunk"])
-        if row["status"] == "failed" and earlier is not None:
-            if earlier["hash"] != row["hash"]:
-                continue  # a different version that failed was never stored; the earlier one still is
-            if stored.get(key, {}).get("hash") == row["hash"]:
-                rows[row["chunk"]] = stored[key]  # this version was stored before the rewrite failed
-                continue
-        if row["status"] == "completed":
-            stored[key] = row
-        elif stored.get(key, {}).get("hash") != row["hash"]:
-            stored.pop(key, None)  # a different version may have landed
-        rows[row["chunk"]] = row
+    for (instance, chunk), attempts in WriteLog(run).attempts.items():
+        tried = [a for a in attempts if a.status != "not_sent"]
+        held = next((a for a in reversed(tried) if a.status in MAY_HOLD), None)
+        if tried:
+            stands = held if held is not None and held.status == "completed" else tried[-1]
+            latest.setdefault(instance, {})[chunk] = stands.row
     return latest
 
 
 def select_chunks(manifest: list[dict[str, Any]], args: argparse.Namespace) -> list[dict[str, Any]]:
     if args.all:
         return manifest
-    wanted = [c.strip() for c in args.chunks.split(",") if c.strip()]
+    # Each chunk once, however often it is named: a chunk named twice would be sent twice.
+    wanted = list(dict.fromkeys(c.strip() for c in args.chunks.split(",") if c.strip()))
     by_id = {row["id"]: row for row in manifest}
     unknown = [c for c in wanted if c not in by_id]
     if unknown:
@@ -2104,9 +2786,10 @@ def select_chunks(manifest: list[dict[str, Any]], args: argparse.Namespace) -> l
 def cmd_write(args: argparse.Namespace) -> int:
     run = Run(args.run)
     run.ensure()
-    instances = list(dict.fromkeys(args.instance))
+    # One spelling per instance: the log keys every row by it, so `A`'s rows and `a`'s are one instance's.
+    instances = list(dict.fromkeys(instance.lower() for instance in args.instance))
     for instance in instances:
-        if not UUID_RE.fullmatch(instance.lower()):
+        if not UUID_RE.fullmatch(instance):
             raise UsageError(f"not an instance id: {instance}")
     # The manifest and the log are read under the lock, so no other `write` or `prepare` can change
     # them between reading what is due and sending it.
@@ -2128,53 +2811,112 @@ def mark_stored(run: Run, instances: list[str], args: argparse.Namespace) -> int
     Only chunks whose current version is `unknown` are touched, and nothing is sent: this closes
     the question so a later `--resend-unknown` does not store them a second time.
     """
-    latest = state_by_instance(run)
+    log = WriteLog(run)
     marked, left = [], []
     rows = []
     for chunk in select_chunks(run.load_manifest(), args):
         for instance in instances:
-            row = latest.get(instance, {}).get(chunk["id"])
-            status = row["status"] if row and row["hash"] == chunk["hash"] else None
+            state = log.state(instance, chunk["id"], chunk["hash"])
             entry = {"chunk": chunk["id"], "instance": instance}
-            if status in ("unknown", "sending"):
+            if state.name == "unknown":
                 rows.append({"at": now_iso(), **entry, "hash": chunk["hash"], "status": "completed",
                              "note": "marked stored after a check"})
                 marked.append(entry)
             else:
-                left.append({**entry, "status": status or "not_written"})
-    with run.state.open("a", encoding="utf-8") as handle:
-        handle.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+                left.append({**entry, "status": state.name})
+    append_log(run.state, rows)
     emit({"run": str(run.root), "marked_stored": marked, "not_unknown": left})
     return 0
+
+
+def refused_entry(chunk: str, instance: str, row: dict[str, Any]) -> dict[str, Any]:
+    """A refused write as the report lists it: the server's message, which gives one line per
+    incomplete record with its fix, and those records from the rejection. The whole rejection is in
+    the log."""
+    rejection = row.get("rejection") or {}
+    records = rejection.get("records") if isinstance(rejection.get("records"), list) else []
+    entry = {
+        "chunk": chunk,
+        "instance": instance,
+        "error": row.get("error", ""),
+        "records_to_fix": [r for r in records if isinstance(r, dict) and r.get("status") == "incomplete"],
+    }
+    # The server lists a bounded number of incomplete records per write and counts the rest; the count is kept, so a
+    # dense chunk's report says how many records it does not show.
+    more = rejection.get("more_incomplete_records")
+    if isinstance(more, int) and not isinstance(more, bool) and more > 0:
+        entry["more_incomplete_records"] = more
+    return entry
 
 
 def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Namespace) -> int:
     manifest = run.load_manifest()
     chunks = select_chunks(manifest, args)
-    latest = state_by_instance(run)
+    writer = Writer(run, cli, args)
+    # Each instance this write names is logged, so `status` lists it even when nothing is sent to it; so is each told
+    # here that its keys allow for repeated heading paths, since each instance has a schema of its own. Being told so
+    # holds only for the keys it was told under: they are read and logged for each instance told so, now or before,
+    # so keys changed since, or that cannot be read, release no chunk.
+    acks = (REPEATS_KEYED, SHARED_KEYED)
+    told = {row["instance"].lower() for row in read_jsonl(run.instance_log) if row["status"] in acks}
+    keys = {
+        i: writer.key_definitions(i)
+        for i in instances
+        if args.repeated_paths_keyed or args.shared_sources_keyed or i in told
+    }
+    named = [{"at": now_iso(), "instance": i, "status": NAMED, **({"keys": keys[i]} if i in keys else {})}
+             for i in instances]
+    if args.repeated_paths_keyed:
+        named += [{"at": now_iso(), "instance": i, "status": REPEATS_KEYED, "keys": keys[i]} for i in instances]
+    if args.shared_sources_keyed:
+        # The collisions the operator reviewed: those the manifest lists now. A page joining one later changes it.
+        groups = sorted({str(row["source_group"]) for row in manifest if row.get("source_group")})
+        named += [{"at": now_iso(), "instance": i, "status": SHARED_KEYED, "keys": keys[i], "groups": groups}
+                  for i in instances]
+    append_log(run.instance_log, named)
+    log = WriteLog(run)
     tasks: list[Task] = []
-    buckets = ("completed", "already_written", "failed", "pending", "unknown", "not_attempted")
+    buckets = ("completed", "already_written", "failed", "refused", "pending", "unknown", "not_attempted",
+               "held_repeated_path", "held_shared_source")
     counts = {i: dict.fromkeys(buckets, 0) for i in instances}
     held: list[dict[str, Any]] = []  # unknown from earlier runs: listed, so each can be checked
+    held_refused: list[dict[str, Any]] = []  # refused in an earlier run: never sent again as it is
+    # A chunk with a heading path its page repeats is sent to an instance only once the run is told that instance keys
+    # every section-keyed type on a value its records state as well (--repeated-paths-keyed): a refresh that brings a
+    # repeat to a corpus whose keys were settled without one stops here rather than merging two sections' records. A
+    # chunk of a page sharing its source with another waits likewise for --shared-sources-keyed, for that collision.
+    held_repeated: list[dict[str, Any]] = []
+    held_shared: list[dict[str, Any]] = []
     for chunk in chunks:
         for instance in instances:
-            row = latest.get(instance, {}).get(chunk["id"])
-            status = row["status"] if row and row["hash"] == chunk["hash"] else None
-            if status == "sending":
-                status = "unknown"  # the run stopped while this write was leaving: it may have landed
-            if status == "completed" and not args.force:
+            state = log.state(instance, chunk["id"], chunk["hash"])
+            row = state.attempt.row if state.attempt is not None else {}
+            step = next_step(
+                state, bool(chunk.get("repeated")), instance in log.repeats_keyed, force=args.force,
+                resend_refused=args.resend_refused, resend_unknown=args.resend_unknown,
+                shared_held=shared_held(chunk, instance, log),
+            )
+            if step == "skip":
                 counts[instance]["already_written"] += 1
-                continue
-            if status == "unknown" and not (args.force or args.resend_unknown):
+            elif step == "hold_refused":
+                counts[instance]["refused"] += 1
+                held_refused.append(refused_entry(chunk["id"], instance, row))
+            elif step == "hold_unknown":
                 counts[instance]["unknown"] += 1
-                reason = (row or {}).get("error") or f"{MAY_HAVE_LANDED}: the run stopped while this write was being sent"
+                reason = row.get("error") or f"{MAY_HAVE_LANDED}: the run stopped while this write was being sent"
                 held.append({"chunk": chunk["id"], "instance": instance, "error": reason})
-                continue
-            # This same text still in flight is collected first, even under --force: a second
-            # copy sent while the first is being processed would land beside it, its id lost.
-            resume = row.get("write_id") if row and status in ("queued", "pending") else None
-            tasks.append(Task(chunk, instance, resume))
-    writer = Writer(run, cli, args)
+            elif step in ("hold_repeated", "hold_shared"):
+                bucket = "held_repeated_path" if step == "hold_repeated" else "held_shared_source"
+                counts[instance][bucket] += 1
+                (held_repeated if step == "hold_repeated" else held_shared).append(held_entry(chunk, instance))
+            else:
+                resume = state.attempt.write_id if step == "follow" and state.attempt is not None else None
+                fresh_held = (
+                    "held_repeated_path" if chunk.get("repeated") and instance not in log.repeats_keyed
+                    else "held_shared_source" if shared_held(chunk, instance, log)
+                    else ""
+                )
+                tasks.append(Task(chunk, instance, resume, fresh_held=fresh_held))
     total = len(tasks)
     progress(f"[write] {total} writes to send ({'pilot' if args.sync else 'bulk'}, {args.concurrency} at a time)")
     started = time.monotonic()
@@ -2216,13 +2958,23 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
     outcomes = [f.result() for f in futures if f.done() and not f.cancelled()]
     failures = []
     unknown: list[dict[str, Any]] = []
+    refused: list[dict[str, Any]] = []
     pilot = []
     for task in (t for t, f in zip(tasks, futures) if f.cancelled()):
         counts[task.instance]["not_attempted"] += 1
     for outcome in outcomes:
         bucket = counts[outcome.task.instance]
-        key = outcome.status if outcome.status in ("completed", "failed", "pending", "unknown") else "not_attempted"
+        reported = ("completed", "failed", "refused", "pending", "unknown")
+        key = outcome.status if outcome.status in reported else "not_attempted"
         bucket[key] += 1
+        # A followed write's fresh copy a hold kept back is reported beside that write's own outcome.
+        if outcome.held_fresh:
+            bucket[outcome.held_fresh] += 1
+            entry = held_entry(outcome.task.chunk, outcome.task.instance)
+            (held_repeated if outcome.held_fresh == "held_repeated_path" else held_shared).append(entry)
+        if outcome.status == "refused":
+            row = {"error": outcome.error, "rejection": outcome.rejection}
+            refused.append(refused_entry(outcome.task.chunk["id"], outcome.task.instance, row))
         if outcome.status == "failed":
             failures.append({"chunk": outcome.task.chunk["id"], "instance": outcome.task.instance, "error": outcome.error})
         if outcome.status == "unknown":
@@ -2239,6 +2991,17 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
         "failures_count": len(failures),
         # This run's unknown writes, then those held back from earlier runs, each with its reason.
         "unknown": (unknown + held)[:50],
+        # Refused writes stored nothing, and are not sent again as they are: this run's, then those
+        # held from earlier runs, each with the server's message and the records it names.
+        "refused": (refused + held_refused)[:20],
+        "refused_count": len(refused) + len(held_refused),
+        **({"refused_next": REFUSED_NEXT} if refused or held_refused else {}),
+        "held_repeated_path": held_repeated[:20],
+        "held_repeated_path_count": len(held_repeated),
+        **({"held_repeated_path_next": REPEATED_PATH_NEXT} if held_repeated else {}),
+        "held_shared_source": held_shared[:20],
+        "held_shared_source_count": len(held_shared),
+        **({"held_shared_source_next": SHARED_SOURCE_NEXT} if held_shared else {}),
         "seconds": int(time.monotonic() - started),
         "log": str(run.state),
     }
@@ -2251,7 +3014,12 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
         return 130
     if writer.stop_reason:
         return 3
-    return 1 if failures or unknown else 0
+    return 1 if failures or unknown or refused or held_refused or held_repeated or held_shared else 0
+
+
+def held_entry(chunk: dict[str, Any], instance: str) -> dict[str, Any]:
+    """A held chunk as the report lists it."""
+    return {"chunk": chunk["id"], "instance": instance, "page": chunk["url"], "section": chunk["section"]}
 
 
 class RunLock:
@@ -2370,19 +3138,25 @@ def estimate(run: Run, manifest: list[dict[str, Any]], pilot: list[dict[str, Any
 def cmd_status(args: argparse.Namespace) -> int:
     run = Run(args.run)
     manifest = run.load_manifest()
-    latest = state_by_instance(run)
+    log = WriteLog(run)
+    # What a plain `write` would do with each chunk (`next_step`), counted: a held chunk under its reason, one it would
+    # send under where it stands (`outdated`: an earlier text of it was written).
+    counted = {"skip": "completed", "follow": "pending", "hold_refused": "refused", "hold_unknown": "unknown",
+               "hold_repeated": "held_repeated_path", "hold_shared": "held_shared_source"}
     report = {}
-    for instance, rows in latest.items():
-        states = {"completed": 0, "failed": 0, "pending": 0, "unknown": 0, "outdated": 0, "not_written": 0}
+    for instance in log.instances:
+        states = dict.fromkeys(
+            ("completed", "failed", "refused", "pending", "unknown", "outdated", "not_written", "held_repeated_path",
+             "held_shared_source"),
+            0,
+        )
         for chunk in manifest:
-            row = rows.get(chunk["id"])
-            if row is None:
-                states["not_written"] += 1
-            elif row["hash"] != chunk["hash"]:
-                states["outdated"] += 1  # an earlier version of this chunk was written
-            else:
-                status = {"queued": "pending", "sending": "unknown"}.get(row["status"], row["status"])
-                states[status] = states.get(status, 0) + 1
+            state = log.state(instance, chunk["id"], chunk["hash"])
+            step = next_step(
+                state, bool(chunk.get("repeated")), instance in log.repeats_keyed,
+                shared_held=shared_held(chunk, instance, log),
+            )
+            states[counted.get(step, state.name)] += 1
         report[instance] = states
     emit({"run": str(run.root), "chunks": len(manifest), "instances": report})
     return 0
@@ -2517,19 +3291,27 @@ def build_parser() -> argparse.ArgumentParser:
     with_run(p)
     p.add_argument(
         "--include", action="append", default=None,
-        help="Keep pages whose URL, group or title contains TEXT (replaces the run's saved includes)",
+        help="Keep pages whose URL, group or title contains TEXT, case aside, or with =URL the page at exactly "
+             "that URL (replaces the run's saved includes)",
     )
     p.add_argument(
         "--exclude", action="append", default=None,
-        help="Drop pages whose URL, group or title contains TEXT (replaces the run's saved excludes)",
+        help="Drop pages whose URL, group or title contains TEXT, case aside, or with =URL the page at exactly "
+             "that URL (replaces the run's saved excludes)",
     )
     p.add_argument("--reset-scope", action="store_true", help="Forget the run's saved scope")
     p.set_defaults(func=cmd_discover)
 
     p = sub.add_parser("prepare", help="Fetch, normalise and chunk the pages in scope")
     with_run(p)
-    p.add_argument("--include", action="append", default=None, help="Replace the scope's include filters")
-    p.add_argument("--exclude", action="append", default=None, help="Replace the scope's exclude filters")
+    p.add_argument(
+        "--include", action="append", default=None,
+        help="Replace the scope's include filters (TEXT or =URL, as discover)",
+    )
+    p.add_argument(
+        "--exclude", action="append", default=None,
+        help="Replace the scope's exclude filters (TEXT or =URL, as discover)",
+    )
     p.add_argument("--max-chars", type=int, default=None, help=f"Chunk size ceiling in characters (default {MAX_CHARS_DEFAULT})")
     p.add_argument("--refresh", action="store_true", help="Fetch web pages again instead of using the run's copies")
     p.add_argument("--fetch-concurrency", type=int, default=FETCH_CONCURRENCY)
@@ -2554,6 +3336,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--resend-unknown", action="store_true",
         help="Send again the chunks whose earlier write may or may not have landed (status unknown)",
+    )
+    p.add_argument(
+        "--resend-refused", action="store_true",
+        help="Send again the chunks whose earlier write was refused, once the instance's description makes "
+             "extraction state what the refusal named",
+    )
+    p.add_argument(
+        "--repeated-paths-keyed", action="store_true",
+        help="Send chunks with a heading path their page repeats: every type keyed on its section is keyed on a "
+             "value its records state as well, in each --instance named. Remembered for those instances, for the "
+             "keys write reads now: while a later write reads other keys or none, those chunks are held again",
+    )
+    p.add_argument(
+        "--shared-sources-keyed", action="store_true",
+        help="Send chunks of pages whose sources xmemory may read as one (prepare's shared_sources): every type keyed "
+             "on the source keeps them apart, in each --instance named. Remembered for the collisions listed now and "
+             "the keys write reads now: a page joining a collision later, or other keys, hold them again",
     )
     p.add_argument(
         "--mark-stored", action="store_true",
