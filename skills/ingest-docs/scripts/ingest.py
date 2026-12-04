@@ -90,7 +90,8 @@ REPEATED_PATH_NEXT = (
     "the schema, these chunks are held again; pass it again once the new keys allow for repeated paths too). A "
     "chunk marked shared_source comes from a page whose Source: line xmemory may read as another page's (prepare "
     "lists them under shared_sources): if the two are one page, leave all but one out with --exclude =URL, its "
-    "exact URL, and prepare again; otherwise the same keys allow for it"
+    "exact URL, repeating the run's earlier excludes with it since a new --exclude replaces them, and prepare "
+    "again; otherwise the same keys allow for it"
 )
 # Pause before asking again for a finished write's report, times the attempt.
 REPORT_RETRY_SECONDS = 5
@@ -1128,13 +1129,16 @@ def fence_parts(lines: list[str]) -> tuple[str, str, list[str]]:
     end of its list item or quote, has no closing line of its own: its pieces close with the opening fence's marks,
     after the same prefix, so no line of its code is taken for the closing one."""
     opener = lines[0]
-    fence = re.match(r"^([\s>]*)(`{3,}|~{3,})", opener)
+    # The prefix may hold the list marker of the item the fence opens on (`- ```bash`).
+    fence = re.match(r"^((?:[ \t>]|[-*+][ \t]|\d{1,9}[.)][ \t])*)(`{3,}|~{3,})", opener)
     if fence is None:
         return opener, lines[-1] if len(lines) > 1 else opener, lines[1:-1]
     marks = fence.group(2)
     closing = r"[\s>]*" + re.escape(marks[0]) + "{" + str(len(marks)) + r",}\s*"
     closes = len(lines) > 1 and re.fullmatch(closing, lines[-1])
-    return (opener, lines[-1], lines[1:-1]) if closes else (opener, fence.group(1) + marks, lines[1:])
+    # A closing line stands inside the item, as indented as its text: a list marker reads as spaces of its width.
+    indent = re.sub(r"[-*+]|\d{1,9}[.)]", lambda m: " " * len(m.group()), fence.group(1))
+    return (opener, lines[-1], lines[1:-1]) if closes else (opener, indent + marks, lines[1:])
 
 
 def around_code(block: Block) -> list[Block]:
@@ -1444,6 +1448,53 @@ def quotes_a_path(block: Block) -> bool:
     return block.quotes_path if block.kind == "heading" else bool(quoted_paths(block.text))
 
 
+# An HTML line break, which a reader of the write may take for the end of a line.
+LINE_BREAK = re.compile(r"<br\s*/?>", re.I)
+
+
+def cut_at_quoted_lines(block: Block) -> list[Block]:
+    """A paragraph, list, quote or table cut right after each of its lines, or each HTML line break, that ends what
+    reads like a path line (`quoted_paths`, a label written over two lines included) when more of its text follows, so
+    the section's own path line can be written between them (`assign_paths`). The code it holds is never cut: a label
+    there is code. Each piece keeps its section, and the code it holds by its own lines."""
+    lines = block.text.split("\n")
+    in_code = {n for start, end, _ in block.code for n in range(start, end)}
+    # The block's text as (line, text) segments: each line, cut after a line break that follows a label in it.
+    segments: list[tuple[int, str]] = []
+    for n, line in enumerate(lines):
+        rest = line
+        while n not in in_code and (brk := next(
+            (m for m in LINE_BREAK.finditer(rest) if quoted_paths(rest[: m.start()]) and rest[m.end():].strip()), None
+        )):
+            segments.append((n, rest[: brk.end()]))
+            rest = rest[brk.end():]
+        segments.append((n, rest))
+    # The last line of each code block that holds what reads like a path line: the cut comes after the code.
+    code_quoting = {end - 1 for start, end, _ in block.code if quoted_paths("\n".join(lines[start:end]))}
+    cuts: list[int] = []
+    for k, (n, text) in enumerate(segments[:-1]):
+        prior = segments[k - 1][1] if k else ""
+        if n in in_code:
+            ends_a_label = n in code_quoting
+        else:
+            ends_a_label = bool(quoted_paths(text)) or (
+                bool(quoted_paths(f"{prior}\n{text}")) and not quoted_paths(prior)
+            )
+        if ends_a_label and any(not re.fullmatch(r"[\s>]*", t) for _, t in segments[k + 1 :]):
+            cuts.append(k + 1)
+    if not cuts:
+        return [block]
+    pieces: list[Block] = []
+    for begin, end in zip([0, *cuts], [*cuts, len(segments)]):
+        part = segments[begin:end]
+        first = part[0][0]
+        numbers = list(dict.fromkeys(m for m, _ in part))
+        text = "\n".join("".join(t for m, t in part if m == n) for n in numbers)
+        code = tuple((s - first, e - first, k) for s, e, k in block.code if first <= s and e - first <= len(numbers))
+        pieces.append(replace(block, text=text, code=code))
+    return pieces
+
+
 def assign_paths(blocks: list[Block]) -> list[str]:
     """Give every block the heading path in force for it, every heading of the page counted, H1s included, and write
     each path on a line of its own (SECTION_PATH) above its heading, the heading line left as the page writes it, and
@@ -1489,8 +1540,16 @@ def assign_paths(blocks: list[Block]) -> list[str]:
             block.text = f"{line}\n\n{block.text}" if block.text else line
     # After the page's own text that reads like a path line, a heading's own included, the section's path line is
     # written again when more of the section follows, so the nearest path line above that text is the section's own
-    # and a record there keeps its section once the chunk is sent. It is written after the paths were counted: being
-    # the section's own line again, it repeats nothing.
+    # and a record there keeps its section once the chunk is sent. Text of a paragraph, list, quote or table after such
+    # a line within it is cut off first (`cut_at_quoted_lines`), so it gets the line too. It is written after the paths
+    # were counted: being the section's own line again, it repeats nothing.
+    blocks[:] = [
+        piece
+        for block in blocks
+        for piece in (
+            cut_at_quoted_lines(block) if block.kind in ("text", "table") and not block.generated else [block]
+        )
+    ]
     position = 0
     while position < len(blocks) - 1:
         block = blocks[position]

@@ -875,6 +875,76 @@ class ChunkingTests(unittest.TestCase):
         self.assertEqual((section_of(text, "The limit is 5.", title), loose_section(text, "The limit is 5.")),
                          (own, own))
 
+    def test_text_after_a_quoted_path_line_inside_its_own_block_keeps_its_section(self) -> None:
+        # The same within one block: text after a line, or an HTML line break, that reads like a path line has the
+        # section's own path line between them, so a record there keeps its section once its chunk is sent, a long
+        # paragraph cut into pieces included.
+        quote = "Section path: Guide > Examples"
+
+        def loose_section(text: str, marker: str) -> str:
+            for line in reversed(text[: text.index(marker)].splitlines()):
+                if found := ingest.quoted_paths(line):
+                    return found[0]
+            return ""
+
+        filler = "\n".join(f"Filler sentence number {i} of the paragraph." for i in range(40))
+        shapes = {
+            "a paragraph": (f"Write the line as\n{quote}\nThe limit is 5.", 6000),
+            "a line break": (f"Write the line as<br>{quote}<br>The limit is 5.", 6000),
+            "a list": (f"- {quote}\n- The limit is 5.", 6000),
+            "a quote": (f"> {quote}\n> The limit is 5.", 6000),
+            "a table": (f"| Line |\n| --- |\n| {quote} |\n| The limit is 5. |", 6000),
+            "a long paragraph": (f"{filler}\n{quote}\nThe limit is 5.\n{filler}", 700),
+            "code in a list": (f"- Run:\n\n  ```\n  {quote}\n  echo x\n  ```\n- The limit is 5.", 6000),
+            "two quoted lines in a row": (f"{quote}\nSection path: Guide > More\nThe limit is 5.", 6000),
+        }
+        for shape, (block, size) in shapes.items():
+            with self.subTest(shape):
+                markdown = f"# Guide\n\n## Limits\n\n{block}\n\n## Examples\n\nx\n"
+                title, chunks = ingest.chunk_page(markdown, "", size)
+                [chunk] = [c for c in chunks if "The limit is 5." in c.body]
+                text = ingest.render_chunk(title, chunk.label, "https://d.example/g", chunk.body)
+                self.assertEqual((section_of(text, "The limit is 5.", title), loose_section(text, "The limit is 5.")),
+                                 ("Guide > Limits", "Guide > Limits"))
+                # The code is never cut: the cut comes after it.
+                if shape == "code in a list":
+                    self.assertIn(f"  ```\n  {quote}\n  echo x\n  ```", text)
+        # A label written over two lines is cut after its second.
+        markdown = "# Guide\n\n## Limits\n\nWrite it as Section\npath: Guide > Examples\nThe limit is 5.\n"
+        title, chunks = ingest.chunk_page(markdown, "", 6000)
+        cut = f"path: Guide > Examples\n\n{ingest.SECTION_PATH}Guide > Limits\n\nThe limit is 5."
+        self.assertIn(cut, chunks[0].body)
+
+    def test_the_section_s_path_line_written_again_is_its_own_line_with_its_note(self) -> None:
+        # Written again right after the quoting block as the section's own line, with the repeat note when the
+        # section's path repeats; never before a heading, which writes its own.
+        quote = "> Section path: Guide > Examples"
+        title, chunks = ingest.chunk_page(f"# Guide\n\n## Limits\n\n{quote}\n\nThe limit is 5.\n", "", 6000)
+        self.assertIn(f"{quote}\n\n{ingest.SECTION_PATH}Guide > Limits\n\nThe limit is 5.", chunks[0].body)
+        markdown = f"# Guide\n\n## Limits\n\n{quote}\n\nThe limit is 5.\n\n## Limits\n\nnine\n"
+        title, chunks = ingest.chunk_page(markdown, "", 6000)
+        self.assertIn(f"{quote}\n\n{ingest.SECTION_PATH}Guide > Limits\n{ingest.REPEATED_PATH_NOTE}\n\nThe limit is 5.",
+                      chunks[0].body)
+        title, chunks = ingest.chunk_page(f"# Guide\n\n## Limits\n\n{quote}\n\n## Next\n\nx\n", "", 6000)
+        lines = chunks[0].body.splitlines()
+        self.assertEqual(lines.count(f"{ingest.SECTION_PATH}Guide > Limits"), 1)
+
+    def test_an_unclosed_fence_opening_on_a_list_marker_line_repeats_no_line(self) -> None:
+        # A fence that opens on the list item's own line, and one opened with four marks whose last line is three
+        # (code, not its close): each piece closes inside the item with the opening marks, and no line repeats.
+        code = [f"echo step {i:04d} " + "x" * 60 for i in range(300)]
+        for opener, marks, tail in (("- ```bash", "```", []), ("- ````bash", "````", ["  ```"])):
+            with self.subTest(opener):
+                block = "\n".join([opener, *("  " + line for line in code), *tail])
+                _, chunks = ingest.chunk_page(f"# Guide\n\n## Steps\n\n{block}\n", "", ingest.MAX_CHARS_DEFAULT)
+                pieces = [c.body for c in chunks if "echo step" in c.body]
+                self.assertGreater(len(pieces), 1)
+                for body in pieces:
+                    self.assertEqual(len(re.findall(rf"^  {marks}$", body, re.M)), 1, body[-80:])
+                self.assertEqual([sum(line in body for body in pieces) for line in code], [1] * len(code))
+                if tail:
+                    self.assertEqual(sum(bool(re.search(r"^  ```$", body, re.M)) for body in pieces), 1)
+
     def test_an_unclosed_code_block_in_a_list_past_the_hard_limit_repeats_no_line(self) -> None:
         # A fence the page never closes runs to the end of its list item: each piece cut from it is fenced, and every
         # line of the code is in one piece alone, the last one included.
