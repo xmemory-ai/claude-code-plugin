@@ -91,7 +91,9 @@ REPEATED_PATH_NEXT = (
     "chunk marked shared_source comes from a page whose Source: line xmemory may read as another page's (prepare "
     "lists them under shared_sources): if the two are one page, leave all but one out with --exclude =URL, its "
     "exact URL, repeating the run's earlier excludes with it since a new --exclude replaces them, and prepare "
-    "again; otherwise the same keys allow for it"
+    "again; otherwise every type keyed on the source, a page record keyed on its URL included, needs a value its "
+    "records state as well, or such records left out by the description, before --repeated-paths-keyed releases "
+    "both pages"
 )
 # Pause before asking again for a finished write's report, times the attempt.
 REPORT_RETRY_SECONDS = 5
@@ -857,7 +859,6 @@ def cmd_discover(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------------------------
 
 FENCE_OPEN = re.compile(r"^\s*(`{3,}|~{3,})")
-TABLE_SEPARATOR = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
 # MDX module lines: `import X from "pkg"`, `import "pkg"`, `export const ...`. The quotes keep an
 # ordinary sentence that starts with "import ... from" out of it.
 MDX_IMPORT = re.compile(
@@ -1085,7 +1086,8 @@ def expand_oversize(blocks: list[Block], max_chars: int) -> list[Block]:
             out.append(block)
         elif block.kind == "table":
             lines = block.text.split("\n")
-            header = lines[:2] if len(lines) > 1 and TABLE_SEPARATOR.match(lines[1]) else lines[:1]
+            # The parser opens a table only on its header row and the delimiter row below it, whatever their dashes.
+            header = lines[:2]
             body: list[str] = []
             for row in lines[len(header):]:
                 body.extend(slices(row, max_chars) if len(row) > max_chars else [row])
@@ -1463,19 +1465,19 @@ def cut_at_quoted_lines(block: Block) -> list[Block]:
         return [block]
     lines = block.text.split("\n")
     in_code = {n for start, end, _ in block.code for n in range(start, end)}
-    header: list[str] = []
-    if block.kind == "table":
-        header = lines[:2] if len(lines) > 1 and TABLE_SEPARATOR.match(lines[1]) else lines[:1]
+    # A table's header row and delimiter row, as the parser opened the table on them.
+    header = lines[:2] if block.kind == "table" else []
 
     def has_text(text: str) -> bool:
         return not re.fullmatch(r"[\s>]*", text)
 
     # The block's text as (line, text) segments: each line, cut after a line break that follows a label in it when more
-    # text follows on the line; each such break is a cut below, so no piece holds two segments of one line.
+    # text follows on the line, but for a table's row, which is cut only whole; each such break is a cut below, so no
+    # piece holds two segments of one line.
     segments: list[tuple[int, str]] = []
     for n, line in enumerate(lines):
         rest = line
-        while n not in in_code and n >= len(header) and (brk := next(
+        while n not in in_code and block.kind != "table" and (brk := next(
             (m for m in LINE_BREAK.finditer(rest) if has_text(rest[m.end():]) and quoted_paths(rest[: m.start()])), None
         )):
             segments.append((n, rest[: brk.end()]))
@@ -1513,7 +1515,9 @@ def assign_paths(blocks: list[Block]) -> list[str]:
     each path on a line of its own (SECTION_PATH) above its heading, the heading line left as the page writes it, and
     above the text before the first heading (INTRO_PATH): a write's text names the full path of each section it
     holds, however the page is chunked, a record a heading itself introduces sits under its own path, and a heading
-    put above or below a section leaves its path as it was.
+    put above or below a section that takes no heading under it leaves its path as it was. One put between a section
+    and the heading above it, at a level that takes the section under it, gives it a new path, as any edit of its
+    heading path does: a refresh writes its records under the new key, and those under the old one stay.
 
     A path the page uses for more than one section, compared by `match_key`, keeps its own text and is never numbered,
     since a number moves when the page changes; each such section carries REPEATED_PATH_NOTE instead. Text of the page
@@ -1593,7 +1597,7 @@ def chunk_page(
     blocks = parse_blocks(text)
     # A page with one H1 is titled by it, and one with several by the title it is given, its front matter's, or its
     # first H1's. Every H1 line stays where it is: each heads its own section and opens the path of each heading below
-    # it, so a heading added anywhere leaves every other section's path as it was.
+    # it, so a heading added that takes no section under it leaves every other section's path as it was.
     h1s = [b for b in blocks if b.kind == "heading" and b.level == 1]
     title = (h1s[0].source or h1s[0].title) if h1s else ""
     if len(h1s) > 1:
@@ -2052,6 +2056,8 @@ class Task:
     instance: str
     resume_write_id: str | None = None
     rejection: dict[str, Any] | None = None  # the server's, once it refused the write
+    # A write followed by its id whose chunk is held for a repeated path: no fresh copy of it is sent.
+    fresh_held: bool = False
 
 
 @dataclass
@@ -2078,7 +2084,7 @@ class Writer:
 
     def log(
         self, task: Task, status: str, write_id: str | None = None, error: str = "",
-        rejection: dict[str, Any] | None = None,
+        rejection: dict[str, Any] | None = None, *, preflight: bool = False,
     ) -> None:
         row: dict[str, Any] = {
             "at": now_iso(),
@@ -2087,6 +2093,8 @@ class Writer:
             "hash": task.chunk["hash"],
             "status": status,
         }
+        if preflight:
+            row["preflight"] = True
         if write_id:
             row["write_id"] = write_id
         if error:
@@ -2247,8 +2255,18 @@ class Writer:
                     return Outcome(task, "unknown", write_id, error)
             else:
                 self.log(task, "failed", write_id, error)
+            # A fresh copy of a chunk whose page repeats a heading path is sent only while the instance's keys allow
+            # for that, after following a write under --force or a failure too.
+            if task.fresh_held:
+                return Outcome(task, "held_repeated_path")
         # The text sent is what the log records, so a chunk rewritten mid-run is not mistaken for sent.
-        text = (self.run.root / task.chunk["file"]).read_text(encoding="utf-8")
+        try:
+            text = (self.run.root / task.chunk["file"]).read_text(encoding="utf-8")
+        except OSError as exc:
+            # Nothing was sent: an attempt of its own, so what an earlier one wrote or was refused still stands.
+            error = f"could not read the chunk: {exc}"
+            self.log(task, "failed", error=error, preflight=True)
+            return Outcome(task, "failed", error=error)
         task.chunk = dict(task.chunk, hash=content_hash(text))
         last_error = ""
         for round_ in range(2):
@@ -2616,7 +2634,8 @@ class WriteLog:
     def add(self, row: dict[str, Any]) -> None:
         self.name(row["instance"])
         attempts = self.attempts.setdefault((row["instance"], row["chunk"]), [])
-        attempt = None if row["status"] == "sending" else self._attempt_of(attempts, row)
+        # A failure before anything was sent (`preflight`) is an attempt of its own, so it ends none that was sent.
+        attempt = None if row["status"] == "sending" or row.get("preflight") else self._attempt_of(attempts, row)
         if attempt is None:
             attempts.append(Attempt(row["hash"], row, row.get("write_id")))
             return
@@ -2838,7 +2857,8 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
                                       **({"shared_source": True} if chunk.get("shared_source") else {})})
             else:
                 resume = state.attempt.write_id if step == "follow" and state.attempt is not None else None
-                tasks.append(Task(chunk, instance, resume))
+                fresh_held = bool(chunk.get("repeated")) and instance not in log.repeats_keyed
+                tasks.append(Task(chunk, instance, resume, fresh_held=fresh_held))
     total = len(tasks)
     progress(f"[write] {total} writes to send ({'pilot' if args.sync else 'bulk'}, {args.concurrency} at a time)")
     started = time.monotonic()
@@ -2886,9 +2906,14 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
         counts[task.instance]["not_attempted"] += 1
     for outcome in outcomes:
         bucket = counts[outcome.task.instance]
-        reported = ("completed", "failed", "refused", "pending", "unknown")
+        reported = ("completed", "failed", "refused", "pending", "unknown", "held_repeated_path")
         key = outcome.status if outcome.status in reported else "not_attempted"
         bucket[key] += 1
+        if outcome.status == "held_repeated_path":
+            chunk = outcome.task.chunk
+            held_repeated.append({"chunk": chunk["id"], "instance": outcome.task.instance, "page": chunk["url"],
+                                  "section": chunk["section"],
+                                  **({"shared_source": True} if chunk.get("shared_source") else {})})
         if outcome.status == "refused":
             row = {"error": outcome.error, "rejection": outcome.rejection}
             refused.append(refused_entry(outcome.task.chunk["id"], outcome.task.instance, row))
