@@ -997,10 +997,12 @@ class ChunkingTests(unittest.TestCase):
         # The code a piece holds is found at its own lines, so a long fence after the cut stays whole; and a quote
         # whose label is followed only by its empty marker lines is not cut there.
         code = [f"echo step {i:04d} " + "x" * 60 for i in range(115)]
-        fence = "\n".join("  " + line for line in ["```bash", *code, "```"])
+        own = "\n".join(["```bash", *code, "```"])
+        fence = "\n".join("  " + line for line in own.split("\n"))
         markdown = f"# Guide\n\n## Steps\n\n- Section path: Guide > Examples\n- Run:\n\n{fence}\n- Done.\n"
         _, chunks = ingest.chunk_page(markdown, "", ingest.MAX_CHARS_DEFAULT)
-        self.assertTrue(any(fence in c.body for c in chunks))
+        # Whole, and set out of its list item (`set_out`).
+        self.assertTrue(any(own in c.body for c in chunks))
         quote = "> Write it as\n> Section path: Guide > Examples\n>"
         _, chunks = ingest.chunk_page(f"# Guide\n\n## Limits\n\n{quote}\n\nThe limit is 5.\n", "", 6000)
         self.assertIn(f"{quote}\n\n{ingest.SECTION_PATH}Guide > Limits\n\nThe limit is 5.", chunks[0].body)
@@ -1044,9 +1046,10 @@ class ChunkingTests(unittest.TestCase):
         pieces = [c.body for c in chunks if "echo step" in c.body]
         self.assertGreater(len(pieces), 1)
         for body in pieces:
-            # Opened and closed inside the list item, the closing fence as indented as the opening one.
-            self.assertEqual((body.count("  ```bash"), body.count("```"), len(re.findall(r"^  ```$", body, re.M))),
-                             (1, 2, 1), body[:80])
+            # Opened and closed, set out of its list item (`set_out`), the closing fence as indented as the opening one.
+            opened, closed = len(re.findall(r"^```bash$", body, re.M)), len(re.findall(r"^```$", body, re.M))
+            fences = (opened, body.count("```"), closed)
+            self.assertEqual(fences, (1, 2, 1), body[:80])
         self.assertEqual([sum(line in body for body in pieces) for line in code], [1] * len(code))
 
     def test_a_code_block_stays_whole_up_to_the_hard_limit_wherever_it_stands(self) -> None:
@@ -1083,6 +1086,96 @@ class ChunkingTests(unittest.TestCase):
                 for whole in (code[:60], code[60:]) if shape == "two fences in a list" else (code,):
                     self.assertTrue(any(all(line in c.body for line in whole) for c in chunks))
 
+    def test_a_table_inside_a_list_keeps_its_rows_and_columns_when_cut(self) -> None:
+        # Cut by size, a list's table is cut as a table, its header on each part; cut after a path line in the item, a
+        # table indented past the code margin is set out to read on its own. Every row's values stay in their columns
+        # as the parser reads the sent chunks.
+        rows = [f"| item{i} | " + "v" * 150 + " |" for i in range(4)]
+        sized = "- Item:\n\n" + "\n".join("  " + line for line in ["| Name | Value |", "| --- | --- |", *rows])
+        _, chunks = ingest.chunk_page(f"# Guide\n\n## Steps\n\n{sized}\n", "", 500)
+        data = [row for row in self.table_rows(chunks) if row != ["Name", "Value"]]
+        self.assertEqual(data, [[f"item{i}", "v" * 150] for i in range(4)])
+        quoted = "123. Section path: Examples\n\n     | Name | Max |\n     | --- | --- |\n     | Widget | 100 |"
+        _, chunks = ingest.chunk_page(f"# Guide\n\n## Limits\n\n{quoted}\n", "", 6000)
+        self.assertEqual([row for row in self.table_rows(chunks) if row != ["Name", "Max"]], [["Widget", "100"]])
+
+    @staticmethod
+    def read_as(chunks: list[ingest.Chunk], words: str) -> str:
+        """How the parser reads the text holding ``words`` in the chunks' bodies: as code, a list item's opening text, a
+        quote's text or text."""
+        for chunk in chunks:
+            depth = 0
+            tokens = ingest.markdown_parser().parse(chunk.body)
+            for k, token in enumerate(tokens):
+                depth += (token.type == "blockquote_open") - (token.type == "blockquote_close")
+                if words in token.content and token.type in ("code_block", "fence", "inline"):
+                    if token.type != "inline":
+                        return "code"
+                    if token.content.startswith(words) and k >= 2 and tokens[k - 2].type == "list_item_open":
+                        return "item"
+                    return "quote" if depth else "text"
+        return "missing"
+
+    def test_a_piece_cut_out_of_a_list_item_reads_as_it_did_in_the_item(self) -> None:
+        # A piece taken out of list items, after a path line or by size, is set back line by line by the columns the
+        # items it was cut from indent that line: what an item held reads as it did there (a table as a table, a quote
+        # as a quote, text as text, code as code) and a later item as an item, tabs, nesting and a quote around the
+        # list alike.
+        table = ["| Name | Max |", "| --- | --- |", "| Widget | 100 |"]
+        cases = {
+            "later items": "1. Section path: Guide > Examples\n\n" + "\n".join("     " + r for r in table)
+            + "\n2. next",
+            "tabs": "1. Section path: Guide > Examples\n\n" + "\n".join("\t" + r for r in table) + "\n2. next",
+            "a tab after a marker": "-\tSection path: Guide > Examples\n\n" + "\n".join("     " + r for r in table)
+            + "\n- next",
+            "nested": "- Outer\n  1. Section path: Guide > Examples\n\n" + "\n".join("      " + r for r in table)
+            + "\n  2. next\n- after",
+            "in a quote": "> 1. Section path: Guide > Examples\n>\n" + "\n".join(">      " + r for r in table)
+            + "\n> 2. next",
+        }
+        cases["after a line break"] = cases["later items"].replace("Examples\n", "Examples<br>more\n", 1)
+        for name, listed in cases.items():
+            with self.subTest(name):
+                _, chunks = ingest.chunk_page(f"# Guide\n\n## Limits\n\n{listed}\n", "", 6000)
+                rows = [row for row in self.table_rows(chunks) if row != ["Name", "Max"]]
+                self.assertEqual((rows, self.read_as(chunks, "next")), ([["Widget", "100"]], "item"))
+        wide = "10. Section path: Guide > Examples\n    more of ten\n\n    > quoted in ten\n\n        code of ten"
+        wide += "\n11. next"
+        _, chunks = ingest.chunk_page(f"# Guide\n\n## Limits\n\n{wide}\n", "", 6000)
+        read = [self.read_as(chunks, words) for words in ("more of ten", "quoted in ten", "code of ten", "next")]
+        self.assertEqual(read, ["text", "quote", "code", "item"])
+        # Two items opened on one line; a later item of the nested list after the text of the first, and its code.
+        both = "- 1. Section path: Guide > Examples\n\n       text of one\n   2. two\n\n          code of two\n- after"
+        _, chunks = ingest.chunk_page(f"# Guide\n\n## Limits\n\n{both}\n", "", 6000)
+        read = [self.read_as(chunks, words) for words in ("text of one", "two", "code of two", "after")]
+        self.assertEqual(read, ["text", "item", "code", "item"])
+        # Cut by size, around a table the item holds and with none.
+        paragraphs = "10. Start\n\n" + "\n\n".join(f"    Paragraph {i} " + "w" * 150 for i in range(4))
+        for sized in (paragraphs, paragraphs + "\n\n" + "\n".join("    " + r for r in table)):
+            with self.subTest(sized[-20:]):
+                _, chunks = ingest.chunk_page(f"# Guide\n\n## Steps\n\n{sized}\n\n    After\n11. next\n", "", 500)
+                words = [*(f"Paragraph {i}" for i in range(4)), "After", "next"]
+                self.assertEqual([self.read_as(chunks, w) for w in words], ["text"] * 5 + ["item"])
+                rows = [row for row in self.table_rows(chunks) if row != ["Name", "Max"]]
+                self.assertEqual(rows, [["Widget", "100"]] if "|" in sized else [])
+
+    def test_a_heading_inside_a_list_item_holds_its_section_as_a_repeated_path(self) -> None:
+        # A heading inside a list item names a section the path line cannot: its section's path counts as repeated, so
+        # the chunk is held and the section carries the note.
+        markdown = "# API\n\n## Limits\n\n- ### Mobile\n\n  The limit is 5.\n- ### Desktop\n\n  The limit is 9.\n"
+        repeated: list[str] = []
+        _, chunks = ingest.chunk_page(markdown, "", 6000, repeated=repeated)
+        self.assertEqual((repeated, chunks[0].repeated), (["API > Limits"], True))
+        self.assertIn(f"{ingest.SECTION_PATH}API > Limits\n{ingest.REPEATED_PATH_NOTE}", chunks[0].body)
+
+    def test_a_pipe_ends_a_quoted_path_only_in_a_table_row(self) -> None:
+        # Outside a table a pipe is part of the path: the quote names the real `A | B` section, which carries the note.
+        markdown = "# Guide\n\n## A | B\n\nreal\n\n## Other\n\nSection path: Guide > A | B\n\nx\n"
+        repeated: list[str] = []
+        _, chunks = ingest.chunk_page(markdown, "", 6000, repeated=repeated)
+        self.assertEqual(repeated, ["Guide > A | B"])
+        self.assertIn(f"{ingest.SECTION_PATH}Guide > A | B\n{ingest.REPEATED_PATH_NOTE}", chunks[0].body)
+
     def test_a_list_notes_only_the_code_inside_it(self) -> None:
         # Its own fence, by its lines within the list; a code block after the list is a block of its own.
         markdown = "- Run:\n\n  ```\n  a\n  ```\n- Done.\n\nText.\n\n```\nb\n```\n\n    c\n"
@@ -1098,8 +1191,8 @@ class ChunkingTests(unittest.TestCase):
         self.assertGreater(len(pieces), 1)
         for body in pieces:
             self.assertLessEqual(len(body), ingest.MAX_CHARS_DEFAULT * ingest.HARD_MAX_FACTOR + 200)
-            # Each piece is opened and closed as the page fences it.
-            self.assertEqual((body.count("   ```bash"), body.count("```")), (1, 2), body[:80])
+            # Each piece is opened and closed as the page fences it, set out of its list item (`set_out`).
+            self.assertEqual((len(re.findall(r"^```bash$", body, re.M)), body.count("```")), (1, 2), body[:80])
         self.assertTrue(all(any(line in body for body in pieces) for line in code))
 
     def test_only_a_code_block_past_the_hard_limit_is_cut(self) -> None:
@@ -2054,6 +2147,38 @@ class WriteLoopTests(unittest.TestCase):
             rows.append({"url": url, "key": ingest.canonical_key(url), "group": "", "title": "", "in_scope": True,
                          "body_file": name})
         ingest.write_jsonl(Path(self.run_dir, "pages.jsonl"), rows)
+
+    def test_a_source_written_before_still_collides_after_it_leaves_the_pages(self) -> None:
+        # A page written once may still have records stored after it fails to load or leaves the scope: a new page
+        # whose source xmemory reads as that one is held all the same. One never written leaves no such records (the
+        # exclude case of the shared-sources test).
+        self.add_url_pages(("https://d.example/API", "# Rate limits\n\n## Limits\n\nThe limit is 5.\n"))
+        run_main(["prepare", "--run", self.run_dir])
+        self.assertEqual(self.write("--all")[0], 0)
+        self.add_url_pages(("https://d.example/api", "# Rate limits\n\n## Limits\n\nThe limit is 9.\n"))
+        _, prepared = run_main(["prepare", "--run", self.run_dir, "--exclude", "=https://d.example/API"])
+        self.assertEqual(prepared["pages_sharing_a_source"], 1)
+        code, report = self.write("--all")
+        self.assertEqual((code, report["instances"][INSTANCE]["held_shared_source"]), (1, 1))
+
+    def test_a_followed_refusal_is_reported_with_its_records_beside_the_held_copy(self) -> None:
+        # The followed write was refused: the report gives that refusal, its records and its next step, and the fresh
+        # copy the keys no longer allow is held, with no second send.
+        self.schema(Limit=["source_url", "section", "name"])
+        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n")
+        run_main(["prepare", "--run", self.run_dir])
+        [held] = [row["id"] for row in ingest.read_jsonl(Path(self.run_dir, "manifest.jsonl")) if row["repeated"]]
+        self.mode("pending")
+        self.write("--chunks", held, "--repeated-paths-keyed", "--sync", "--status-timeout", "1")
+        self.schema(Limit=["source_url", "section"])
+        self.mode("refused")
+        code, report = self.write("--chunks", held, "--force", "--sync")
+        mine = report["instances"][INSTANCE]
+        self.assertEqual((code, mine["refused"], mine["held_repeated_path"]), (1, 1, 1))
+        self.assertEqual(len(report["refused"]), 1)
+        self.assertTrue(report["refused"][0]["records_to_fix"])
+        self.assertIn("refused_next", report)
+        self.assertEqual(self.calls("--no-wait"), 1)
 
     def test_pages_sharing_a_source_are_held_until_their_collision_is_acknowledged(self) -> None:
         # An acknowledgement of repeated paths releases no page whose source xmemory reads as another's: those are

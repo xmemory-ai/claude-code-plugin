@@ -891,6 +891,12 @@ class Block:
     # The tables a list or a quote holds, by their first line and the line after their last, in the block's own lines:
     # a cut after a path line never falls inside one (`cut_at_quoted_lines`).
     tables: tuple[tuple[int, int], ...] = ()
+    # A list or a quote holding a heading: sections the path line cannot name, so its section counts as repeated.
+    nested_heading: bool = False
+    # The list items a list or a quote holds: each one's first line and the line after its last, in the block's own
+    # lines, and the columns its marker and its content start at (`list_items`); in a piece cut from the block, an item
+    # opened above the piece has a first line below 0, and the piece's lines it holds are set out of it (`set_out`).
+    items: tuple[tuple[int, int, int, int], ...] = ()
 
     @property
     def opens(self) -> bool:
@@ -946,6 +952,29 @@ def inner_tokens(tokens: list[Any], index: int) -> Iterator[Any]:
         position += 1
 
 
+def list_items(lines: list[str], opened: list[Any], start: int) -> tuple[tuple[int, int, int, int], ...]:
+    """The list items the parser opened in a block of ``lines`` that starts at page line ``start``: each one's first
+    line and the line after its last, in the block's own lines, and the columns its marker and its content start at,
+    tabs read as stops of four as the parser reads them. Content starts after the marker's spaces, or one space after
+    the marker when five or more follow it (they start indented code) or none does (an item opened on a blank line)."""
+    items: list[tuple[int, int, int, int]] = []
+    # The column after the last item opened on each line: an item opened in an item starts after it (`- 1. text`).
+    after: dict[int, int] = {}
+    for token in opened:
+        first = token.map[0] - start
+        line = lines[first].expandtabs(4) if 0 <= first < len(lines) else ""
+        marker = (token.info or "") + token.markup
+        found = re.compile(r"[ >]*(" + re.escape(marker) + ")").match(line, after.get(first, 0))
+        if found is None:
+            continue
+        rest = line[found.end():]
+        gap = len(rest) - len(rest.lstrip(" "))
+        content = found.end() + (gap if rest.strip() and gap <= 4 else 1)
+        after[first] = content
+        items.append((first, min(token.map[1] - start, len(lines)), found.start(1), content))
+    return tuple(items)
+
+
 def parse_blocks(markdown: str) -> list[Block]:
     """Split Markdown into its top-level blocks as CommonMark reads them: headings (ATX and Setext), code (fenced,
     indented or `<pre>`), tables and text, a list or a quote noting the code blocks inside it. Each block is its
@@ -992,7 +1021,11 @@ def parse_blocks(markdown: str) -> list[Block]:
                 for t in inner if t.type == "table_open" and t.map is not None
             )
             nested = kind == "text"
-            blocks.append(Block(kind, "\n".join(source), code=code if nested else (), tables=tables if nested else ()))
+            # A heading inside a list item or a quote opens no section of the page's path (`assign_paths`).
+            heading = nested and any(t.type == "heading_open" for t in inner)
+            items = list_items(source, [t for t in inner if t.type == "list_item_open"], start) if nested else ()
+            blocks.append(Block(kind, "\n".join(source), code=code if nested else (), tables=tables if nested else (),
+                                nested_heading=heading, items=items))
     text_lines(taken, len(lines))
     return blocks
 
@@ -1040,7 +1073,8 @@ def normalise(markdown: str) -> tuple[str, str]:
 
 
 def join_blocks(blocks: list[Block]) -> str:
-    return "\n\n".join(b.text for b in blocks)
+    # A piece cut out of list items after a path line is sent set out of them (`set_out`); it is no longer than cut.
+    return "\n\n".join("\n".join(set_out(b, b.text.split("\n"), 0)) if b.items else b.text for b in blocks)
 
 
 def blocks_length(blocks: list[Block]) -> int:
@@ -1129,8 +1163,8 @@ def expand_oversize(blocks: list[Block], max_chars: int) -> list[Block]:
             out.append(replace(block, text="\n".join([opener] + piece + [closer])))
         elif block.kind == "code":
             out.extend(replace(block, text=t) for t in split_text(block.text, hard_max))
-        elif block.kind == "text" and block.code:
-            out.extend(expand_oversize(around_code(block), max_chars))
+        elif block.kind == "text" and (block.code or block.tables or block.items):
+            out.extend(expand_oversize(around_code(block, max_chars), max_chars))
         elif block.kind == "text":
             out.extend(replace(block, text=t) for t in split_text(block.text, max_chars))
         else:
@@ -1155,24 +1189,77 @@ def fence_parts(lines: list[str]) -> tuple[str, str, list[str]]:
     return (opener, lines[-1], lines[1:-1]) if closes else (opener, indent + marks, lines[1:])
 
 
-def around_code(block: Block) -> list[Block]:
-    """A list or a quote too long for one chunk, as the stretches of text between the code blocks it holds and those
-    code blocks, each as a block of its own kind; a stretch with nothing but blank or quote-marker lines is left out."""
+def around_code(block: Block, max_chars: int) -> list[Block]:
+    """A list or a quote too long for one chunk, as the code blocks and tables it holds, each a block of its own kind,
+    and the stretches of text between them, cut between lines to fit (`text_pieces`); each piece set out of the list
+    items it was cut from (`set_out`). A stretch with nothing but blank or quote-marker lines is left out."""
     lines = block.text.split("\n")
+    units = sorted([*block.code, *((start, end, "table") for start, end in block.tables)])
     pieces: list[Block] = []
     at = 0
-    for start, end, kind in [*block.code, (len(lines), len(lines), "")]:
-        text = lines[at:start]
-        while text and re.fullmatch(r"[\s>]*", text[0]):
-            text.pop(0)
-        while text and re.fullmatch(r"[\s>]*", text[-1]):
-            text.pop()
-        if text:
-            pieces.append(replace(block, text="\n".join(text), code=()))
+    for start, end, kind in [*units, (len(lines), len(lines), "")]:
+        pieces.extend(text_pieces(block, lines, at, start, max_chars))
         if kind:
-            pieces.append(replace(block, kind=kind, text="\n".join(lines[start:end]), code=()))
+            text = "\n".join(set_out(block, lines[start:end], start))
+            pieces.append(replace(block, kind=kind, text=text, code=(), tables=(), items=()))
         at = max(at, end)
     return pieces
+
+
+def text_pieces(block: Block, lines: list[str], begin: int, end: int, max_chars: int) -> list[Block]:
+    """Lines ``begin`` to ``end`` of a list or a quote, blank and quote-marker lines at either end left out, cut
+    between lines into pieces that fit, each set out of the list items it was cut from (`set_out`); a line too long
+    for a piece alone is cut as text is (`split_text`)."""
+    while begin < end and re.fullmatch(r"[\s>]*", lines[begin]):
+        begin += 1
+    while end > begin and re.fullmatch(r"[\s>]*", lines[end - 1]):
+        end -= 1
+    spans: list[tuple[int, int]] = []
+    first, size = begin, -1
+    for n in range(begin, end):
+        if n > first and size + 1 + len(lines[n]) > max_chars:
+            spans.append((first, n))
+            first, size = n, -1
+        size += 1 + len(lines[n])
+    if begin < end:
+        spans.append((first, end))
+    return [
+        replace(block, text=text, code=(), tables=(), items=())
+        for a, b in spans
+        for text in split_text("\n".join(set_out(block, lines[a:b], a)), max_chars)
+    ]
+
+
+def set_out(block: Block, lines: list[str], at: int) -> list[str]:
+    """Lines of a list or a quote from its line ``at`` on, taken out of the list items opened above ``at`` that hold
+    it, to read on their own as they read in those items: each line such an item holds loses the blank columns from
+    the outermost item's marker to the content of the innermost item that holds the line, so what an item indents (a
+    table, a quote, text, the indented code it holds as code) keeps its own indentation and no more, and a line past
+    those items is left as it is. A line that leaves an item the text line above it is in comes after a blank line (a
+    quote's marker kept), so a later item still reads as one rather than as more of that text."""
+    held = sorted((item for item in block.items if item[0] < at < item[1]), key=lambda item: item[2])
+    if not held:
+        return lines
+    out: list[str] = []
+    above: list[tuple[int, int, int, int]] = held
+    for n, line in enumerate(lines, at):
+        inner = [item for item in held if n < item[1]]
+        if len(inner) < len(above) and out and out[-1].strip(" \t>"):
+            lead = re.match(r"[ \t>]*", line)
+            out.append((lead.group().expandtabs(4)[: held[0][2]] if lead else "").rstrip())
+        out.append(set_back(line, held[0][2], inner[-1][3]) if inner else line)
+        above = inner
+    return out
+
+
+def set_back(line: str, start: int, stop: int) -> str:
+    """``line`` with the blank columns it has from ``start`` up to ``stop`` taken out, tabs read as stops of four;
+    a quote's marker before ``start`` stays."""
+    lead = re.match(r"[ \t>]*", line)
+    wide = lead.group().expandtabs(4) if lead else ""
+    blank = len(wide[start:]) - len(wide[start:].lstrip(" "))
+    drop = min(blank, stop - start)
+    return wide[:start] + wide[start + drop :] + line[len(lead.group()) :] if lead and drop > 0 else line
 
 
 def split_text(text: str, max_chars: int) -> list[str]:
@@ -1416,8 +1503,9 @@ REPEATED_PATH_NOTE = "(This heading path appears more than once on this page.)"
 # The name a heading with no text of its own (`#`, `# {#anchor}`) has in a path.
 UNTITLED = "(untitled heading)"
 # The path line's label wherever the page's own text holds it (`readings`), as a phrase of its own: not inside a word
-# (`intersection path:`, `cross-section path:`, `section_path:`), with the rest of its line or cell: the path it names.
-QUOTED_PATH = re.compile(r"(?<![\w-])section\s+path\s*:([^\n|]*)", re.I)
+# (`intersection path:`, `cross-section path:`, `section_path:`), with the rest of its line, or of its cell in a table
+# row (`quoted_paths`): the path it names.
+QUOTED_PATH = re.compile(r"(?<![\w-])section\s+path\s*:([^\n]*)", re.I)
 # How much of a quoted path a report shows: the page's own text, which may run on, is not the agent's to read.
 QUOTED_PATH_SHOWN = 200
 
@@ -1441,7 +1529,11 @@ def quoted_paths(text: str) -> list[str]:
     found: dict[str, str] = {}
     for reading in readings(text):
         for m in QUOTED_PATH.finditer(reading):
-            found.setdefault(match_key(m.group(1)), m.group(1).strip())
+            path = m.group(1)
+            # In a table row, a cell ends at the next pipe; anywhere else a pipe is part of the path.
+            if "|" in reading[reading.rfind("\n", 0, m.start()) + 1 : m.start()]:
+                path = path.split("|")[0]
+            found.setdefault(match_key(path), path.strip())
     return list(found.values())
 
 
@@ -1521,7 +1613,14 @@ def cut_at_quoted_lines(block: Block) -> list[Block]:
         text = "\n".join([*(header if begin else []), *(t for _, t in part)])
         code = tuple((s - first, e - first, k) for s, e, k in block.code if first <= s and e - first <= len(part))
         tables = tuple((s - first, e - first) for s, e in block.tables if first <= s and e - first <= len(part))
-        pieces.append(replace(block, text=text, code=code, tables=tables))
+        # The list items the piece's lines are in, by its own lines: one opened above it, or on its first line when that
+        # is the rest of a line cut after a line break, is set out of when the piece is sent (`set_out`).
+        rest = begin > 0 and segments[begin - 1][0] == first
+        items = tuple(
+            (s - first - (rest and s == first), e - first, marker, content)
+            for s, e, marker, content in block.items if e > first and s < first + len(part)
+        )
+        pieces.append(replace(block, text=text, code=code, tables=tables, items=items))
     return pieces
 
 
@@ -1555,7 +1654,9 @@ def assign_paths(blocks: list[Block]) -> list[str]:
         if block.kind == "heading":
             block.quotes_path = bool(quotes)
         own = [(path_of(block), 1)] if block.opens else []
-        named.append((block, own + [(path, 2) for path in quotes]))
+        # Headings inside a list or a quote open sections its path line cannot name: its section counts as repeated.
+        nested = [(path_of(block), 2)] if block.nested_heading else []
+        named.append((block, own + nested + [(path, 2) for path in quotes]))
     counts: dict[str, int] = {}
     for _, paths in named:
         for path, weight in paths:
@@ -1786,10 +1887,15 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
             })
     # Two pages whose `Source:` lines xmemory reads as one give a key on `[source_url, section]` the same value for two
     # sections of one path: every chunk of such pages is held until the run is told that collision is keyed apart
-    # (--shared-sources-keyed), each by its collision, the pages' URLs, so a page joining it later is held again.
+    # (--shared-sources-keyed), each by its collision, the pages' URLs, so a page joining it later is held again. The
+    # sources compared are the pages in scope, one that failed to load included, and every source a write of this run
+    # may have stored records under, though its page has left the scope since.
+    listed = list(dict.fromkeys([*(row["url"] for row in manifest), *(page["url"] for page in scoped)]))
+    written = {row["url"] for row in read_jsonl(run.state) if row.get("url") and row["status"] in MAY_HOLD}
+    sources = [*listed, *sorted(written - set(listed))]
     by_source: dict[str, dict[str, str]] = {}
-    for row in manifest:
-        by_source.setdefault(source_key(row["url"]), {})[row["page"]] = row["url"]
+    for url in sources:
+        by_source.setdefault(source_key(url), {}).setdefault(canonical_key(url), url)
     shared = {key: list(pages.values()) for key, pages in by_source.items() if len(pages) > 1}
     for row in manifest:
         if source_key(row["url"]) in shared:
@@ -1821,8 +1927,9 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
         # records state there (SKILL.md, "Keys: settle them in the pilot").
         "pages_repeating_a_heading_path": len(repeated_pages),
         "repeated_heading_paths": repeated_pages[:20],
-        # Pages whose `Source:` lines xmemory reads as one (`source_key`): held like a repeated path (SKILL.md, Keys).
-        "pages_sharing_a_source": sum(len(urls) for urls in shared.values()),
+        # Pages here whose `Source:` lines xmemory may read as another listed source's (`source_key`): held until
+        # --shared-sources-keyed (SKILL.md, Keys); the groups name every such source, earlier ones included.
+        "pages_sharing_a_source": len({row["page"] for row in manifest if row.get("shared_source")}),
         "shared_sources": [urls[:10] for urls in shared.values()][:20],
         "max_chars": max_chars,
         "manifest": str(run.manifest),
@@ -2111,6 +2218,8 @@ class Writer:
             "instance": task.instance,
             "chunk": task.chunk["id"],
             "hash": task.chunk["hash"],
+            # The page's source, so `prepare` knows which sources may have records stored under them.
+            "url": task.chunk.get("url", ""),
             "status": status,
         }
         if preflight:
