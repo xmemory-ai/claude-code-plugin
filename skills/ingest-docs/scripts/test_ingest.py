@@ -515,9 +515,10 @@ class ChunkingTests(unittest.TestCase):
         self.assertEqual(key(before + "\n# Appendix\n\n## Limits\n\nThe limit is 9.\n", "The limit is 9.", ""),
                          "Appendix > Limits")
 
-    def test_a_heading_added_anywhere_leaves_every_other_section_s_path(self) -> None:
+    def test_a_heading_added_that_takes_no_section_under_it_leaves_every_other_section_s_path(self) -> None:
         # Every heading, H1s included, opens the path of each heading below it: adding one, of any level and under any
-        # name the page already uses, above or below, moves no other section's path, and so no stored record's key.
+        # name the page already uses, above or below, moves no other section's path, and so no stored record's key, as
+        # long as it takes no section under it; one put between a section and its parent reparents it (below).
         before = "# Mobile\n\nMobile intro.\n\n## Limits\n\nThe mobile limit is 5.\n"
 
         def keys(markdown: str) -> dict[str, str]:
@@ -536,6 +537,11 @@ class ChunkingTests(unittest.TestCase):
                 self.assertEqual({m: found[m] for m in expected}, expected, after)
                 if path is not None and after.startswith(added):
                     self.assertEqual(found["added"], path, after)
+        # A heading put between a section and its parent takes it under it: a new path, as any edit of its path.
+        markdown = "# Guide\n\n## Mobile\n\nMobile text.\n\n### Limits\n\nThe limit is 5.\n"
+        title, chunks = ingest.chunk_page(markdown, "", 6000)
+        text = ingest.render_chunk(title, chunks[0].label, "https://docs.example/guide", chunks[0].body)
+        self.assertEqual(section_of(text, "The limit is 5.", title), "Guide > Mobile > Limits")
 
     def test_a_heading_keeps_its_inner_spaces_in_its_line_and_its_path(self) -> None:
         # Two spellings that differ in spaces alone are two values: the heading line and the path line keep both.
@@ -944,6 +950,30 @@ class ChunkingTests(unittest.TestCase):
         _, chunks = ingest.chunk_page(f"# Guide\n\n## Limits\n\n{table}\n", "", 6000)
         cut = f"| Section path: Guide > Other | 1 |\n\n{ingest.SECTION_PATH}Guide > Limits\n\n{head}\n| a | 2 |"
         self.assertIn(f"{head}\n{cut}", chunks[0].body)
+
+    def test_a_table_is_cut_only_between_whole_rows_its_parsed_header_on_each_piece(self) -> None:
+        # A line break inside a cell after a label never cuts the row, and each later piece starts with the header
+        # and separator as the parser reads them, a single-dash separator included: the rows the parser reads in the
+        # sent chunk are the page's own, with their values in their columns.
+        table = (
+            "| Name | Note | Max |\n| - | - | - |\n"
+            "| Widget | Section path: Examples<br>Standard | 100 |\n| Gadget | x | 5 |"
+        )
+        title, chunks = ingest.chunk_page(f"# Guide\n\n## Limits\n\n{table}\n", "", 6000)
+        rows: list[list[str]] = []
+        for chunk in chunks:
+            tokens = ingest.markdown_parser().parse(chunk.body)
+            for k, token in enumerate(tokens):
+                if token.type == "tr_open":
+                    cells = []
+                    for inner in tokens[k + 1 :]:
+                        if inner.type == "tr_close":
+                            break
+                        if inner.type == "inline":
+                            cells.append(inner.content)
+                    rows.append(cells)
+        data = [row for row in rows if row != ["Name", "Note", "Max"]]
+        self.assertEqual(data, [["Widget", "Section path: Examples<br>Standard", "100"], ["Gadget", "x", "5"]])
 
     def test_a_cut_keeps_the_code_of_its_piece_and_leaves_a_blank_tail_alone(self) -> None:
         # The code a piece holds is found at its own lines, so a long fence after the cut stays whole; and a quote
@@ -1951,6 +1981,35 @@ class WriteLoopTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(report["instances"][INSTANCE]["completed"], 1)
         self.assertEqual(report["instances"][INSTANCE]["unknown"], 0)
+
+    def test_a_followed_write_sends_no_fresh_copy_of_a_repeated_path_the_keys_no_longer_allow(self) -> None:
+        # A repeated chunk queued under keys that allowed for it, still in flight when the keys change: --force follows
+        # its id, and sends no fresh copy once it lands, since the keys now read no longer allow for the repeat.
+        self.schema(Limit=["source_url", "section", "name"])
+        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n")
+        run_main(["prepare", "--run", self.run_dir])
+        [held] = [row["id"] for row in ingest.read_jsonl(Path(self.run_dir, "manifest.jsonl")) if row["repeated"]]
+        self.mode("pending")
+        self.write("--chunks", held, "--repeated-paths-keyed", "--sync", "--status-timeout", "1")
+        self.schema(Limit=["source_url", "section"])
+        self.mode("ok")
+        code, report = self.write("--chunks", held, "--force", "--sync")
+        self.assertEqual((code, report["instances"][INSTANCE]["held_repeated_path"]), (1, 1))
+        self.assertEqual(self.calls("--no-wait"), 1)
+
+    def test_a_chunk_that_cannot_be_read_keeps_what_was_written_of_it(self) -> None:
+        # A read failure before anything is sent is no attempt at the text: the completed write still stands, so the
+        # same text is not sent again once the file is back.
+        chunk = ingest.read_jsonl(Path(self.run_dir, "manifest.jsonl"))[0]
+        self.assertEqual(self.write("--chunks", chunk["id"])[0], 0)
+        path = Path(self.run_dir, chunk["file"])
+        path.rename(path.with_suffix(".away"))
+        code, report = self.write("--chunks", chunk["id"], "--force")
+        self.assertEqual((code, report["instances"][INSTANCE]["failed"]), (1, 1))
+        path.with_suffix(".away").rename(path)
+        code, report = self.write("--chunks", chunk["id"])
+        self.assertEqual((code, report["instances"][INSTANCE]["already_written"]), (0, 1))
+        self.assertEqual(self.calls("--no-wait"), 1)
 
     def test_force_waits_for_a_write_still_in_flight_then_sends_again(self) -> None:
         self.mode("pending")

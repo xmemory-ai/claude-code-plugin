@@ -285,7 +285,9 @@ A primary key is a **unique constraint**: two mentions with the same key values 
     `write` holds their chunks as it holds a repeated path, below; so are pages whose sources
     differ in punctuation alone, `/v1.10` and `/v11.0`, which xmemory may tell apart; if two are
     one page, leave all but one out with `--exclude =URL`, its exact URL, and prepare again,
-    repeating the run's earlier excludes with it, since a new `--exclude` replaces them);
+    repeating the run's earlier excludes with it, since a new `--exclude` replaces them; if they
+    are different pages, every type keyed on the source, a page record keyed on its URL included,
+    needs a value its records state as well, or such records left out, before both are released);
   - `section`: the section the thing sits in, as the chunk names it: the nearest `Section path:`
     line above it in the chunk's text, without that label (the chunk writes one above every
     heading, a thing the heading itself names included, above the text before the page's first
