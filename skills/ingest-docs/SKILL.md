@@ -294,7 +294,8 @@ A primary key is a **unique constraint**: two mentions with the same key values 
   then `--resend-refused`: that section's thing is left out, rather than stored under another
   section's key, and the chunk's other records are stored. `write` holds every chunk with a
   repeated path until it is told the keys allow for it: pass `--repeated-paths-keyed` once the
-  keys are settled so (the run remembers it).
+  keys are settled so (the run remembers it for each `--instance` that write names, since each
+  instance has a schema of its own).
 - **Settle keys in the pilot.** A key can never be removed later, and changing one needs the
   stored records to be distinct under the new key — `xmemcli schema dry-run` says whether they
   are. A documentation corpus mentions the same things in many sections, so the pilot is the
@@ -525,11 +526,12 @@ the Console shows what the run used.
     gives that field a value, or leaves it out to keep the stored one, then `--resend-refused`, so
     the record's other values are stored with it.
 - **`held_repeated_path`** — a chunk holds a heading path its page uses for more than one section,
-  and the run has not been told the keys allow for that: it was not sent. The report lists up to
+  and the run has not been told that instance's keys allow for that: it was not sent. The report lists up to
   20 under `held_repeated_path`, with `held_repeated_path_count` and what to do in
   `held_repeated_path_next`. Key every type keyed on its section on a value its records state as
   well ([Keys](#keys-settle-them-in-the-pilot); check the change with `xmemcli schema dry-run`),
-  then write again with `--repeated-paths-keyed`, which the run remembers. `status` counts them.
+  then write again with `--repeated-paths-keyed`, which the run remembers for the instances that
+  write names. `status` counts them.
 - **`pending`** — still processing when the wait ran out; the same command checks them again
   without resending.
 - **`unknown`** — the script could not confirm the outcome (for example, the connection dropped

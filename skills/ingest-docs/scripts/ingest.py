@@ -84,7 +84,8 @@ REPEATED_PATH_NEXT = (
     "these chunks hold a heading path their page uses for more than one section, which a key on its section cannot "
     "tell apart: written as they are, those sections' records would share one key. Key every type keyed on its "
     "section on a value its records state as well, such as the thing's name, marked required (check the change "
-    "with `xmemcli schema dry-run` first), then rerun with --repeated-paths-keyed, which the run remembers"
+    "with `xmemcli schema dry-run` first), then rerun with --repeated-paths-keyed, which the run remembers for "
+    "each instance it names"
 )
 # Pause before asking again for a finished write's report, times the attempt.
 REPORT_RETRY_SECONDS = 5
@@ -168,6 +169,8 @@ class Run:
         self.chunk_dir = self.root / "chunks"
         self.manifest = self.root / "manifest.jsonl"
         self.state = self.root / "state.jsonl"
+        # Each instance a `write` named, and each it told its keys allow for repeated heading paths (`WriteLog`).
+        self.instance_log = self.root / "instances.jsonl"
         self.pilot_dir = self.root / "pilot"
         self.answers = self.root / "answers.jsonl"
 
@@ -2278,63 +2281,145 @@ def summarise_changes(changes: Any, primary_keys: dict[str, list[str]]) -> dict[
     }
 
 
-def state_by_instance(run: Run) -> dict[str, dict[str, dict[str, Any]]]:
-    """Last log row per (instance, chunk id): the version of each chunk the instance last received.
+# The outcomes after which a write may be stored, or is: the newest attempt with one of them is what the instance holds.
+MAY_HOLD = ("completed", "queued", "pending", "sending", "unknown")
+# The rows of the instance log (`Run.instance_log`): a `write` that named the instance, and a `write
+# --repeated-paths-keyed` that told the run the instance's keys allow for repeated heading paths.
+NAMED = "named"
+REPEATS_KEYED = "repeated_paths_keyed"
 
-    Keyed by chunk, not by text: a section changed and then changed back must be written again,
-    because the instance now holds what the version in between said.
+
+@dataclass(eq=False)
+class Attempt:
+    """One send of one text of a chunk to one instance, from the row logged as it left to the newest row about it."""
+
+    hash: str
+    row: dict[str, Any]
+    write_id: str | None = None
+
+    @property
+    def status(self) -> str:
+        return self.row["status"]
+
+
+@dataclass
+class ChunkState:
+    """Where one instance stands with the current text of one chunk (`WriteLog.state`)."""
+
+    name: str  # completed | pending | unknown | refused | failed | outdated | not_written
+    attempt: Attempt | None = None  # the attempt that decides it
+    refused_since: bool = False  # completed, then a rewrite of the same text was refused
+
+
+class WriteLog:
+    """The run's logs read back, for `write`, `status` and `--mark-stored` alike: each instance's attempts at each
+    chunk, in the order they were sent (`Run.state`), the instances a `write` named and those told their keys allow
+    for repeated heading paths (`Run.instance_log`).
+
+    A row belongs to the attempt that sent its write: one with a write id to the attempt with that id, or to the newest
+    attempt of its text still being sent; one without to the newest attempt of its text. Anything else starts one.
     """
+
+    def __init__(self, run: Run) -> None:
+        self.attempts: dict[tuple[str, str], list[Attempt]] = {}
+        self.instances: list[str] = []
+        self.repeats_keyed: set[str] = set()
+        for row in read_jsonl(run.instance_log):
+            self.name(row["instance"])
+            if row["status"] == REPEATS_KEYED:
+                self.repeats_keyed.add(row["instance"])
+        for row in read_jsonl(run.state):
+            self.add(row)
+
+    def name(self, instance: str) -> None:
+        if instance not in self.instances:
+            self.instances.append(instance)
+
+    def add(self, row: dict[str, Any]) -> None:
+        self.name(row["instance"])
+        attempts = self.attempts.setdefault((row["instance"], row["chunk"]), [])
+        attempt = None if row["status"] == "sending" else self._attempt_of(attempts, row)
+        if attempt is None:
+            attempts.append(Attempt(row["hash"], row, row.get("write_id")))
+            return
+        attempt.row = row
+        attempt.write_id = row.get("write_id") or attempt.write_id
+
+    @staticmethod
+    def _attempt_of(attempts: list[Attempt], row: dict[str, Any]) -> Attempt | None:
+        write_id = row.get("write_id")
+        if write_id:
+            known = next((a for a in reversed(attempts) if a.write_id == write_id), None)
+            if known is not None:
+                return known
+        newest = next((a for a in reversed(attempts) if a.hash == row["hash"]), None)
+        if write_id and newest is not None and (newest.write_id is not None or newest.status != "sending"):
+            return None  # an id no attempt of this text was given as it left
+        return newest
+
+    def state(self, instance: str, chunk: str, text_hash: str) -> ChunkState:
+        """Where `instance` stands with the text `text_hash` of `chunk`, the newest attempt deciding.
+
+        The newest attempt that may have been stored is what the instance holds: this text (`completed`, `pending` while
+        in flight, `unknown` when it may have landed), or another, so this text is due. A write that certainly did not
+        land, failed, refused or never sent, leaves the instance holding what it held. A failed attempt says nothing of
+        the text either, so a refusal of it before still stands: the text is `refused` until it is sent again.
+        """
+        tried = [a for a in self.attempts.get((instance, chunk), []) if a.status != "not_sent"]
+        held = next((a for a in reversed(tried) if a.status in MAY_HOLD), None)
+        mine = [a for a in tried if a.hash == text_hash]
+        if held is not None and held.hash == text_hash:
+            if held.status == "completed":
+                later = mine[mine.index(held) + 1 :]
+                return ChunkState("completed", held, refused_since=any(a.status == "refused" for a in later))
+            return ChunkState("pending" if held.status in ("queued", "pending") and held.write_id else "unknown", held)
+        news = [a for a in mine if a.status != "failed"]
+        if news and news[-1].status == "refused":
+            return ChunkState("refused", news[-1])
+        if mine and mine[-1].status == "failed":
+            return ChunkState("failed", mine[-1])
+        return ChunkState("outdated" if tried else "not_written")
+
+
+def next_step(
+    state: ChunkState, repeated: bool, repeats_keyed: bool, *, force: bool = False, resend_refused: bool = False,
+    resend_unknown: bool = False,
+) -> str:
+    """What `write` does with a chunk for one instance, and what `status` counts it as (asked with no flags):
+
+    `follow` its write in flight by its id, even under --force, since a second copy beside it would land with its id
+    lost; `skip` it, already written; hold it, `hold_refused` until --resend-refused or --force, `hold_unknown` until a
+    check (--mark-stored, --resend-unknown or --force), `hold_repeated` while its page repeats a heading path and the
+    instance's keys are not said to allow for that; or `send` it.
+    """
+    if state.name == "pending":
+        return "follow"
+    if state.name == "completed" and not force and not (resend_refused and state.refused_since):
+        return "skip"
+    if state.name == "refused" and not (force or resend_refused):
+        return "hold_refused"
+    if state.name == "unknown" and not (force or resend_unknown):
+        return "hold_unknown"
+    if repeated and not repeats_keyed:
+        return "hold_repeated"
+    return "send"
+
+
+def append_log(path: Path, rows: list[dict[str, Any]]) -> None:
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+
+
+def state_by_instance(run: Run) -> dict[str, dict[str, dict[str, Any]]]:
+    """Per instance and chunk, the log row that says what the instance holds of it: the newest attempt that may have
+    been stored when it completed, else the newest attempt (`WriteLog`)."""
     latest: dict[str, dict[str, dict[str, Any]]] = {}
-    # A `sending` row is logged before a write leaves; a run killed at that moment leaves it as the
-    # last row, and it reads as `unknown`. A send that certainly did not land puts the chunk back
-    # as it was before it.
-    before_sending: dict[tuple[str, str], tuple[dict[str, Any] | None, dict[str, Any] | None]] = {}
-    # The version each instance is known to hold, while no other version may have landed since: a
-    # failed rewrite of it does not undo that.
-    stored: dict[tuple[str, str], dict[str, Any]] = {}
-    # Each text of a chunk the instance refused and has not stored since, by hash, with its refusal: held until that
-    # text completes, whatever is queued, fails or is stored in between (`write_locked`).
-    refusals: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
-    for row in read_jsonl(run.state):
-        rows = latest.setdefault(row["instance"], {})
-        key = (row["instance"], row["chunk"])
-        if row["status"] == "refused":
-            refusals.setdefault(key, {})[row["hash"]] = row
-        elif row["status"] == "completed":
-            refusals.get(key, {}).pop(row["hash"], None)
-        if row["status"] == "sending":
-            before_sending[key] = (rows.get(row["chunk"]), stored.get(key))
-            if stored.get(key, {}).get("hash") != row["hash"]:
-                stored.pop(key, None)  # another version is on its way: what is held may change
-            rows[row["chunk"]] = row
-            continue
-        if key in before_sending:
-            earlier, earlier_stored = before_sending.pop(key)
-            if row["status"] in ("failed", "refused", "not_sent"):
-                if earlier is None:
-                    rows.pop(row["chunk"], None)
-                else:
-                    rows[row["chunk"]] = earlier
-                if earlier_stored is not None:
-                    stored[key] = earlier_stored
-        if row["status"] == "not_sent":
-            continue
-        earlier = rows.get(row["chunk"])
-        if row["status"] in ("failed", "refused") and earlier is not None:
-            if earlier["hash"] != row["hash"]:
-                continue  # a different version that failed was never stored; the earlier one still is
-            if stored.get(key, {}).get("hash") == row["hash"]:
-                rows[row["chunk"]] = stored[key]  # this version was stored before the rewrite failed
-                continue
-        if row["status"] == "completed":
-            stored[key] = row
-        elif stored.get(key, {}).get("hash") != row["hash"]:
-            stored.pop(key, None)  # a different version may have landed
-        rows[row["chunk"]] = row
-    for (instance, chunk), held in refusals.items():
-        if held:
-            rows = latest.setdefault(instance, {})
-            rows[chunk] = {**rows.get(chunk, next(reversed(held.values()))), "refusals": held}
+    for (instance, chunk), attempts in WriteLog(run).attempts.items():
+        tried = [a for a in attempts if a.status != "not_sent"]
+        held = next((a for a in reversed(tried) if a.status in MAY_HOLD), None)
+        if tried:
+            stands = held if held is not None and held.status == "completed" else tried[-1]
+            latest.setdefault(instance, {})[chunk] = stands.row
     return latest
 
 
@@ -2376,22 +2461,20 @@ def mark_stored(run: Run, instances: list[str], args: argparse.Namespace) -> int
     Only chunks whose current version is `unknown` are touched, and nothing is sent: this closes
     the question so a later `--resend-unknown` does not store them a second time.
     """
-    latest = state_by_instance(run)
+    log = WriteLog(run)
     marked, left = [], []
     rows = []
     for chunk in select_chunks(run.load_manifest(), args):
         for instance in instances:
-            row = latest.get(instance, {}).get(chunk["id"])
-            status = row["status"] if row and row["hash"] == chunk["hash"] else None
+            state = log.state(instance, chunk["id"], chunk["hash"])
             entry = {"chunk": chunk["id"], "instance": instance}
-            if status in ("unknown", "sending"):
+            if state.name == "unknown":
                 rows.append({"at": now_iso(), **entry, "hash": chunk["hash"], "status": "completed",
                              "note": "marked stored after a check"})
                 marked.append(entry)
             else:
-                left.append({**entry, "status": status or "not_written"})
-    with run.state.open("a", encoding="utf-8") as handle:
-        handle.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+                left.append({**entry, "status": state.name})
+    append_log(run.state, rows)
     emit({"run": str(run.root), "marked_stored": marked, "not_unknown": left})
     return 0
 
@@ -2419,59 +2502,47 @@ def refused_entry(chunk: str, instance: str, row: dict[str, Any]) -> dict[str, A
 def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Namespace) -> int:
     manifest = run.load_manifest()
     chunks = select_chunks(manifest, args)
-    latest = state_by_instance(run)
+    # Each instance this write names is logged, so `status` lists it even when nothing is sent to it; so is each told
+    # here that its keys allow for repeated heading paths, since each instance has a schema of its own.
+    named = [{"at": now_iso(), "instance": i, "status": NAMED} for i in instances]
+    if args.repeated_paths_keyed:
+        named += [{"at": now_iso(), "instance": i, "status": REPEATS_KEYED} for i in instances]
+    append_log(run.instance_log, named)
+    log = WriteLog(run)
     tasks: list[Task] = []
     buckets = ("completed", "already_written", "failed", "refused", "pending", "unknown", "not_attempted",
                "held_repeated_path")
     counts = {i: dict.fromkeys(buckets, 0) for i in instances}
     held: list[dict[str, Any]] = []  # unknown from earlier runs: listed, so each can be checked
     held_refused: list[dict[str, Any]] = []  # refused in an earlier run: never sent again as it is
-    # A chunk with a heading path its page repeats is sent only once the run is told every section-keyed type is keyed
-    # on a value its records state as well (--repeated-paths-keyed, kept in the run's config): a refresh that brings a
+    # A chunk with a heading path its page repeats is sent to an instance only once the run is told that instance keys
+    # every section-keyed type on a value its records state as well (--repeated-paths-keyed): a refresh that brings a
     # repeat to a corpus whose keys were settled without one stops here rather than merging two sections' records.
-    config = run.load_config()
-    if args.repeated_paths_keyed and not config.get("repeated_paths_keyed"):
-        config["repeated_paths_keyed"] = True
-        run.save_config(config)
-    repeats_keyed = bool(config.get("repeated_paths_keyed"))
     held_repeated: list[dict[str, Any]] = []
     for chunk in chunks:
         for instance in instances:
-            row = latest.get(instance, {}).get(chunk["id"])
-            status = row["status"] if row and row["hash"] == chunk["hash"] else None
-            # This text was refused and not stored since: held, whatever came after it, until --resend-refused (or
-            # --force) sends it, even over the same text stored before a refused rewrite; a plain rerun keeps that
-            # stored text as written.
-            refusal = (row or {}).get("refusals", {}).get(chunk["hash"])
-            if refusal is not None and (args.force or args.resend_refused):
-                status = None
-            elif refusal is not None and status != "completed":
-                counts[instance]["refused"] += 1
-                held_refused.append(refused_entry(chunk["id"], instance, refusal))
-                continue
-            if status == "sending":
-                status = "unknown"  # the run stopped while this write was leaving: it may have landed
-            if status == "completed" and not args.force:
+            state = log.state(instance, chunk["id"], chunk["hash"])
+            row = state.attempt.row if state.attempt is not None else {}
+            step = next_step(
+                state, bool(chunk.get("repeated")), instance in log.repeats_keyed, force=args.force,
+                resend_refused=args.resend_refused, resend_unknown=args.resend_unknown,
+            )
+            if step == "skip":
                 counts[instance]["already_written"] += 1
-                continue
-            if status == "refused" and not (args.force or args.resend_refused):
+            elif step == "hold_refused":
                 counts[instance]["refused"] += 1
-                held_refused.append(refused_entry(chunk["id"], instance, row or {}))
-                continue
-            if status == "unknown" and not (args.force or args.resend_unknown):
+                held_refused.append(refused_entry(chunk["id"], instance, row))
+            elif step == "hold_unknown":
                 counts[instance]["unknown"] += 1
-                reason = (row or {}).get("error") or f"{MAY_HAVE_LANDED}: the run stopped while this write was being sent"
+                reason = row.get("error") or f"{MAY_HAVE_LANDED}: the run stopped while this write was being sent"
                 held.append({"chunk": chunk["id"], "instance": instance, "error": reason})
-                continue
-            # This same text still in flight is collected first, even under --force: a second
-            # copy sent while the first is being processed would land beside it, its id lost.
-            resume = row.get("write_id") if row and status in ("queued", "pending") else None
-            if resume is None and chunk.get("repeated") and not repeats_keyed:
+            elif step == "hold_repeated":
                 counts[instance]["held_repeated_path"] += 1
                 held_repeated.append({"chunk": chunk["id"], "instance": instance, "page": chunk["url"],
                                       "section": chunk["section"]})
-                continue
-            tasks.append(Task(chunk, instance, resume))
+            else:
+                resume = state.attempt.write_id if step == "follow" and state.attempt is not None else None
+                tasks.append(Task(chunk, instance, resume))
     writer = Writer(run, cli, args)
     total = len(tasks)
     progress(f"[write] {total} writes to send ({'pilot' if args.sync else 'bulk'}, {args.concurrency} at a time)")
@@ -2681,30 +2752,20 @@ def estimate(run: Run, manifest: list[dict[str, Any]], pilot: list[dict[str, Any
 def cmd_status(args: argparse.Namespace) -> int:
     run = Run(args.run)
     manifest = run.load_manifest()
-    keyed = bool(run.load_config().get("repeated_paths_keyed"))
-    latest = state_by_instance(run)
+    log = WriteLog(run)
+    # What a plain `write` would do with each chunk (`next_step`), counted: a held chunk under its reason, one it would
+    # send under where it stands (`outdated`: an earlier text of it was written).
+    counted = {"skip": "completed", "follow": "pending", "hold_refused": "refused", "hold_unknown": "unknown",
+               "hold_repeated": "held_repeated_path"}
     report = {}
-    for instance, rows in latest.items():
+    for instance in log.instances:
         states = dict.fromkeys(
             ("completed", "failed", "refused", "pending", "unknown", "outdated", "not_written", "held_repeated_path"), 0
         )
         for chunk in manifest:
-            row = rows.get(chunk["id"])
-            # A chunk `write` holds for a repeated heading path, its current text not written yet.
-            held = chunk.get("repeated") and not keyed and not (row and row["hash"] == chunk["hash"])
-            if held and not (row and chunk["hash"] in row.get("refusals", {})):
-                states["held_repeated_path"] += 1
-            elif row is None:
-                states["not_written"] += 1
-            elif chunk["hash"] in row.get("refusals", {}) and not (
-                row["hash"] == chunk["hash"] and row["status"] == "completed"
-            ):
-                states["refused"] += 1  # this text was refused and not stored since
-            elif row["hash"] != chunk["hash"]:
-                states["outdated"] += 1  # an earlier version of this chunk was written
-            else:
-                status = {"queued": "pending", "sending": "unknown"}.get(row["status"], row["status"])
-                states[status] = states.get(status, 0) + 1
+            state = log.state(instance, chunk["id"], chunk["hash"])
+            step = next_step(state, bool(chunk.get("repeated")), instance in log.repeats_keyed)
+            states[counted.get(step, state.name)] += 1
         report[instance] = states
     emit({"run": str(run.root), "chunks": len(manifest), "instances": report})
     return 0
@@ -2885,7 +2946,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--repeated-paths-keyed", action="store_true",
         help="Send chunks with a heading path their page repeats: every type keyed on its section is keyed on a "
-             "value its records state as well. Remembered for the run",
+             "value its records state as well, in each --instance named. Remembered for those instances",
     )
     p.add_argument(
         "--mark-stored", action="store_true",

@@ -973,6 +973,65 @@ class WriteLoopTests(unittest.TestCase):
         code, report = self.write("--all")
         self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
 
+    def test_a_write_in_flight_is_followed_whatever_came_before_it(self) -> None:
+        # The newest write of a text decides where it stands: a resend still in flight after a refusal is followed by
+        # its id on every later run, with or without --resend-refused or --force, and never sent a second time.
+        chunk = self.first_chunk()
+        self.mode("refused")
+        self.write("--chunks", chunk)
+        self.mode("pending")
+        code, report = self.write("--chunks", chunk, "--resend-refused", "--status-timeout", "1")
+        self.assertEqual((code, report["instances"][INSTANCE]["pending"]), (0, 1))
+        _, status = run_main(["status", "--run", self.run_dir])
+        mine = status["instances"][INSTANCE]
+        self.assertEqual((mine["pending"], mine["refused"]), (1, 0))
+        sent = self.calls("--no-wait")
+        for flags in ((), ("--resend-refused",), ("--force",)):
+            polls = self.calls("write-status")
+            code, report = self.write("--chunks", chunk, "--status-timeout", "1", *flags)
+            self.assertEqual((code, report["instances"][INSTANCE]["pending"], report["refused"]), (0, 1, []), flags)
+            self.assertGreater(self.calls("write-status"), polls, flags)
+        self.assertEqual(self.calls("--no-wait"), sent)
+        self.mode("ok")
+        code, report = self.write("--chunks", chunk)
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
+        self.assertEqual(self.calls("--no-wait"), sent)
+        _, status = run_main(["status", "--run", self.run_dir])
+        mine = status["instances"][INSTANCE]
+        self.assertEqual((mine["completed"], mine["refused"]), (1, 0))
+
+    def test_keys_that_allow_for_repeated_paths_are_told_per_instance(self) -> None:
+        # Each instance has its own schema: --repeated-paths-keyed releases the held chunks of the instances it names,
+        # and only theirs, in write and in status alike.
+        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n")
+        run_main(["prepare", "--run", self.run_dir])
+        both = ["write", "--run", self.run_dir, "--xmemcli", self.fake, "--instance", INSTANCE, "--instance", OTHER,
+                "--concurrency", "1", "--all"]
+        code, report = run_main(both)
+        self.assertEqual([report["instances"][i]["held_repeated_path"] for i in (INSTANCE, OTHER)], [1, 1])
+        run_main(["write", "--run", self.run_dir, "--xmemcli", self.fake, "--instance", INSTANCE, "--all",
+                  "--repeated-paths-keyed"])
+        sent = self.calls("--no-wait")
+        code, report = run_main(both)
+        self.assertEqual(code, 1)
+        mine, other = report["instances"][INSTANCE], report["instances"][OTHER]
+        self.assertEqual((mine["already_written"], other["held_repeated_path"]), (3, 1))
+        self.assertEqual(self.calls("--no-wait"), sent)
+        _, status = run_main(["status", "--run", self.run_dir])
+        mine, other = status["instances"][INSTANCE], status["instances"][OTHER]
+        self.assertEqual((mine["held_repeated_path"], other["held_repeated_path"]), (0, 1))
+
+    def test_status_lists_every_instance_a_write_named_even_with_nothing_sent(self) -> None:
+        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n")
+        run_main(["prepare", "--run", self.run_dir])
+        held = [row["id"] for row in ingest.read_jsonl(Path(self.run_dir, "manifest.jsonl")) if row["repeated"]]
+        code, report = self.write("--chunks", ",".join(held))
+        self.assertEqual((code, report["instances"][INSTANCE]["held_repeated_path"]), (1, 1))
+        self.assertEqual(self.calls("--no-wait"), 0)
+        _, status = run_main(["status", "--run", self.run_dir])
+        mine = status["instances"][INSTANCE]
+        self.assertEqual((mine["held_repeated_path"], mine["not_written"]), (1, 2))
+
     def test_a_second_writer_on_the_same_run_is_refused(self) -> None:
         lock = Path(self.run_dir, "run.lock")
         lock.write_text(json.dumps({"pid": os.getpid(), "host": ingest.socket.gethostname(), "since": "now"}))
