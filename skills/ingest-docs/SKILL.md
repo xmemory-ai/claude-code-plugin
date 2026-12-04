@@ -204,7 +204,8 @@ Source: <url>
 ```
 
 and keeps the page's text as written, headings included, with a `Section path: <path>` line
-under each heading: the section's full heading path, every heading above it counted.
+above each heading: the section's full heading path, every heading above it counted. The text
+before the page's first heading has the path `(before any heading)`.
 
 Report pages loaded, pages that failed (and why — a JavaScript-rendered or signed-in page cannot
 be fetched), the chunk count and sizes. On Windows, a chunk listed under `too_long_for_windows`
@@ -276,11 +277,12 @@ A primary key is a **unique constraint**: two mentions with the same key values 
   described as:
   - `source_url`: the chunk's `Source:` line, as written;
   - `section`: the section the thing sits in, as the chunk names it: the nearest `Section path:`
-    line above it in the chunk's text, without that label (the chunk writes one under every
-    heading, and at the start of a part that begins inside a section, with the section's full
-    path, `Install > API > Limits > Mobile > Examples`); the page title when there is none above
-    it. A heading's own title is not enough: two sections of one page often share one
-    (`Mobile > Examples` and `Desktop > Examples`).
+    line above it in the chunk's text, without that label (the chunk writes one above every
+    heading, a thing the heading itself names included, above the text before the page's first
+    heading, `(before any heading)`, and at the start of a part that begins inside a section, with
+    the section's full path, `Install > API > Limits > Mobile > Examples`). A heading's own title is
+    not enough: two sections of one page often share one (`Mobile > Examples` and
+    `Desktop > Examples`).
 
   This key suits only a type that one section introduces at most once. When a section can
   introduce several things of the type (two limits in one `Examples` section), add the value
@@ -292,10 +294,13 @@ A primary key is a **unique constraint**: two mentions with the same key values 
   xmemory may match as one key (`Łódź` and `Lodz`; paths are compared with case, accents,
   spacing and punctuation aside, more loosely than xmemory compares keys). Each such section's
   path line is followed by the line `(This heading path appears more than once on this page.)`
-  in the chunk, and `prepare` reports those pages. The path cannot tell such sections apart, and neither
-  can their order on the page, which changes when the page does. Where the corpus repeats a path,
-  key any type keyed on its section on a value its records state as well, such as the thing's
-  name (`[source_url, section, name]`), marked `required: true`. A write with a record that
+  in the chunk, and `prepare` reports those pages. A page whose own text has a line that reads
+  like a path line (`Section path: …` in an example, say) is treated the same way: the path it
+  names counts as repeated, and the chunk holding that line is held too. The path cannot tell
+  such sections apart, and neither can their order on the page, which changes when the page
+  does. Where the corpus repeats a path, key any type keyed on its section on a value its
+  records state as well, such as the thing's name (`[source_url, section, name]`), marked
+  `required: true`. A write with a record that
   states no such value is refused whole, with a fix line for that record: nothing of the chunk is
   stored, and `write` holds it. Change the description so extraction leaves such a record out,
   then `--resend-refused`: that section's thing is left out, rather than stored under another
@@ -424,7 +429,9 @@ Check, and say what you see:
 - **`came out without its key`** — a keyed object was extracted without a key value; the server
   refuses such a write (`refused`, below). Fix the key or the description that should fill it.
 - **`refused`** — nothing of that write was stored: a record extracted from the chunk leaves out a
-  key part or a required field, or would clear a required field. The report lists the chunk under
+  key part, is a new record without a required field that has no default, or would clear a
+  required field (an update that leaves a required field out keeps the stored value). The report
+  lists the chunk under
   `refused` with the server's message, which gives a line with its fix for each of up to 20
   incomplete records, and those records under `records_to_fix` (up to 100 a write, with
   `more_incomplete_records` counting the rest), each with what is `missing` and what it
@@ -515,7 +522,9 @@ the Console shows what the run used.
 - **`failed`** — list the chunk ids and errors; the same command retries them. A write that keeps
   failing with the same error needs a look at that one chunk.
 - **`refused`** — nothing of that write was stored: a record extracted from the chunk leaves out a
-  key part or a required field, or would clear a required field. The report lists them under
+  key part, is a new record without a required field that has no default, or would clear a
+  required field (an update that leaves a required field out keeps the stored value). The report
+  lists them under
   `refused`, including those held from earlier runs, with the server's message (a line with its
   fix for each of up to 20 incomplete records) and those records under `records_to_fix`; it lists
   at most 20 chunks, `refused_count` gives how many there are, and the run's state log (`log` in

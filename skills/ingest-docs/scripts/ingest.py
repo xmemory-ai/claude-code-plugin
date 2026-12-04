@@ -869,6 +869,10 @@ class Block:
     # The heading path in force for this block, outermost first, every heading of the page counted and a heading's own
     # text last (`assign_paths`): the section the block belongs to.
     path: tuple[str, ...] = ()
+    # Written by the chunker rather than taken from the page: the path line of the text before the first heading.
+    generated: bool = False
+    # Its text holds a line that reads like a path line (`assign_paths`).
+    quotes_path: bool = False
 
 
 def source_heading(raw: str) -> str:
@@ -980,7 +984,8 @@ def normalise(markdown: str) -> tuple[str, str]:
         blank = blank + 1 if not line.strip() else 0
         if blank < 2:
             kept.append(line)
-    return "\n".join(kept).strip() + "\n", title
+    # Blank lines go from both ends; the first line keeps its indentation, so indented code opening a page stays code.
+    return re.sub(r"\A(?:[ \t]*\n)+", "", "\n".join(kept)).rstrip() + "\n", title
 
 
 def join_blocks(blocks: list[Block]) -> str:
@@ -1295,24 +1300,35 @@ def match_key(text: str) -> str:
     return "".join(_match_letters(char) for char in text)
 
 
-# The line the chunker writes under every heading, and at the start of a part that begins inside a section: the
-# section's full heading path, which a heading line alone may not give.
+# The line the chunker writes above every heading, at the start of the text before the page's first heading, and at the
+# start of a part that begins inside a section: the section's full heading path, which a heading line alone may not
+# give. A record's section is the path on the nearest such line above it.
 SECTION_PATH = "Section path: "
-# Written after the path line of each section whose path the page uses more than once, and before the text that sits
-# under the page title alone when a section's path is that title: the path does not tell those sections apart.
+# The path of the text before the page's first heading: the same whatever the page's title or headings become.
+INTRO_PATH = "(before any heading)"
+# Written after the path line of each section whose path the page uses more than once: the path does not tell those
+# sections apart.
 REPEATED_PATH_NOTE = "(This heading path appears more than once on this page.)"
+# A line of the page's own text that reads like a path line (in a quote, a list or code too).
+QUOTED_PATH = re.compile(r"^[\s>*+\-#`|]*" + re.escape(SECTION_PATH.strip()) + r"\s*(.*)$", re.I)
 
 
-def assign_paths(blocks: list[Block], title: str) -> list[str]:
+def path_of(block: Block) -> str:
+    """The section a block belongs to, as its path line gives it."""
+    return " > ".join(block.path) or INTRO_PATH
+
+
+def assign_paths(blocks: list[Block]) -> list[str]:
     """Give every block the heading path in force for it, every heading of the page counted, H1s included, and write
-    each heading's path on a line of its own under it (SECTION_PATH), the heading line left as the page writes it: a
-    write's text names the full path of each section it holds, however the page is chunked, and a heading put above
-    or below a section leaves its path as it was. Text before the first heading sits under the page title.
+    each path on a line of its own (SECTION_PATH) above its heading, the heading line left as the page writes it, and
+    above the text before the first heading (INTRO_PATH): a write's text names the full path of each section it
+    holds, however the page is chunked, a record a heading itself introduces sits under its own path, and a heading
+    put above or below a section leaves its path as it was.
 
-    A path the page uses for more than one section, compared by `match_key` (the text before the first heading counts
-    as one under the page title, unless that heading is an H1 of the title's own text), keeps its own text and is never
-    numbered, since a number moves when the page changes; each such section, and that text, carries
-    REPEATED_PATH_NOTE instead. Returns the repeated paths as the page first writes them."""
+    A path the page uses for more than one section, compared by `match_key`, keeps its own text and is never numbered,
+    since a number moves when the page changes; each such section carries REPEATED_PATH_NOTE instead. A line of the page
+    that reads like a path line (QUOTED_PATH) could be taken for one, so the path it names counts as repeated too, and
+    the block holding it is marked (`Block.quotes_path`). Returns the repeated paths as the page first writes them."""
     stack: list[tuple[int, str]] = []
     headings: list[Block] = []
     for block in blocks:
@@ -1322,27 +1338,32 @@ def assign_paths(blocks: list[Block], title: str) -> list[str]:
             stack.append((block.level, block.source or block.title))
             headings.append(block)
         block.path = tuple(name for _, name in stack)
-    keys = [match_key(" > ".join(block.path)) for block in headings]
-    title_key = match_key(title)
-    intro = bool(blocks) and blocks[0].kind != "heading" and bool(title)
+    if blocks and blocks[0].kind != "heading":
+        blocks.insert(0, Block("text", "", generated=True))
+    # Each block's paths in page order: a section's own, or those its text quotes in lines that read like path lines.
+    named: list[tuple[Block, list[str]]] = []
+    for block in blocks:
+        if block.kind == "heading" or block.generated:
+            named.append((block, [path_of(block)]))
+            continue
+        quotes = [m.group(1).strip() for m in map(QUOTED_PATH.match, block.text.split("\n")) if m]
+        block.quotes_path = bool(quotes)
+        named.append((block, quotes))
     counts: dict[str, int] = {}
-    for key in keys:
-        counts[key] = counts.get(key, 0) + 1
-    # Text before the first heading is one section with that heading only when it is an H1 of the title's own text, the
-    # page's title line; else it is a section of its own under the title, which a heading of that text repeats.
-    opens_with_title = bool(headings) and headings[0].level == 1 and keys[0] == title_key
-    if intro and not opens_with_title:
-        counts[title_key] = counts.get(title_key, 0) + 1
+    for block, paths in named:
+        for path in paths:
+            # A quoted path line is never a section of the page: the path it names counts as repeated even alone.
+            counts[match_key(path)] = counts.get(match_key(path), 0) + (2 if block.quotes_path else 1)
     repeated: dict[str, str] = {}
-    if intro and counts.get(title_key, 0) > 1:
-        repeated[title_key] = title
-        blocks.insert(0, Block("text", REPEATED_PATH_NOTE))
-    for block, key in zip(headings, keys):
-        path = " > ".join(block.path)
-        block.text += f"\n\n{SECTION_PATH}{path}"
-        if counts[key] > 1:
-            block.text += f"\n{REPEATED_PATH_NOTE}"
-            repeated.setdefault(key, path)
+    for block, paths in named:
+        for path in paths:
+            if counts[match_key(path)] > 1:
+                repeated.setdefault(match_key(path), path)
+        if block.kind == "heading" or block.generated:
+            line = f"{SECTION_PATH}{path_of(block)}"
+            if counts[match_key(path_of(block))] > 1:
+                line += f"\n{REPEATED_PATH_NOTE}"
+            block.text = f"{line}\n\n{block.text}" if block.text else line
     return list(repeated.values())
 
 
@@ -1355,10 +1376,9 @@ class Chunk(NamedTuple):
 
 
 def chunk_page(
-    markdown: str, title_hint: str, max_chars: int, fallback_title: str = "", repeated: list[str] | None = None
+    markdown: str, title_hint: str, max_chars: int, repeated: list[str] | None = None
 ) -> tuple[str, list[Chunk]]:
-    """Return the page title and its chunks. ``fallback_title`` is the title a page with none of its own is given,
-    which the text before any heading sits under. The heading paths the page repeats (`assign_paths`) are added to
+    """Return the page title and its chunks. The heading paths the page repeats (`assign_paths`) are added to
     ``repeated`` when one is given."""
     text, front_title = normalise(markdown)
     blocks = parse_blocks(text)
@@ -1372,14 +1392,13 @@ def chunk_page(
     title = title or title_hint or front_title
     if not blocks:
         return title, []
-    repeats = assign_paths(blocks, title or fallback_title)
+    repeats = assign_paths(blocks)
     if repeated is not None:
         repeated.extend(repeats)
     repeated_keys = {match_key(path) for path in repeats}
-    title_key = match_key(title or fallback_title)
 
     def holds_repeat(held: list[Block]) -> bool:
-        return any((match_key(" > ".join(b.path)) if b.path else title_key) in repeated_keys for b in held)
+        return any(b.quotes_path or match_key(path_of(b)) in repeated_keys for b in held)
 
     if blocks_length(blocks) <= max_chars:
         return title, [Chunk("", join_blocks(blocks), holds_repeat(blocks))]
@@ -1388,13 +1407,13 @@ def chunk_page(
         held = [b for unit in group for b in unit.blocks]
         body = join_blocks(held)
         lead = held[0]
-        if group[0].part is not None and group[0].part[0] > 1 and lead.kind != "heading":
-            # A later part starts inside its section, under no heading line: it opens with that section's path line,
-            # and the note when the path repeats. Text under the page title alone has no path line, only the note.
-            note = REPEATED_PATH_NOTE if holds_repeat([lead]) else ""
-            path_line = f"{SECTION_PATH}{' > '.join(lead.path)}" if lead.path else ""
-            opening = "\n".join(line for line in (path_line, note) if line)
-            body = f"{opening}\n\n{body}" if opening else body
+        if group[0].part is not None and group[0].part[0] > 1 and lead.kind != "heading" and not lead.generated:
+            # A later part starts inside its section, under no path line: it opens with that section's path line, and
+            # the note when the path repeats.
+            opening = f"{SECTION_PATH}{path_of(lead)}"
+            if match_key(path_of(lead)) in repeated_keys:
+                opening += f"\n{REPEATED_PATH_NOTE}"
+            body = f"{opening}\n\n{body}"
         chunks.append(Chunk(section_label(group), body, holds_repeat(held)))
     return title, chunks
 
@@ -1494,9 +1513,7 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
             continue
         markdown, html_title = bodies[page["key"]]
         repeats: list[str] = []
-        title, sections = chunk_page(
-            markdown, page.get("title") or html_title, max_chars, fallback_title(page["url"]), repeats
-        )
+        title, sections = chunk_page(markdown, page.get("title") or html_title, max_chars, repeated=repeats)
         title = title or html_title or fallback_title(page["url"])
         if repeats:
             repeated_pages.append({"url": page["url"], "paths": repeats[:10], "more_paths": max(0, len(repeats) - 10)})

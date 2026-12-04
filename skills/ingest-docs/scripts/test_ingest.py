@@ -273,7 +273,7 @@ class ChunkingTests(unittest.TestCase):
         markdown = "---\ntitle: From front matter\n---\nimport Tabs from '@theme/Tabs';\n\nBody text.\n"
         title, chunks = ingest.chunk_page(markdown, "", 6000)
         self.assertEqual(title, "From front matter")
-        self.assertEqual(chunks[0][1].strip(), "Body text.")
+        self.assertEqual(chunks[0][1].strip(), f"{ingest.SECTION_PATH}{ingest.INTRO_PATH}\n\nBody text.")
 
     def test_a_prose_line_that_starts_with_import_is_kept(self) -> None:
         _, chunks = ingest.chunk_page("# Data\n\nimport rows from a CSV file with the loader.\n", "", 6000)
@@ -307,7 +307,7 @@ class ChunkingTests(unittest.TestCase):
         text = ingest.render_chunk(title, chunks[0][0], "https://docs.example/install", chunks[0][1])
         self.assertEqual(section_of(text, "The limit is 5.", title), "Install > Limits > Examples")
         self.assertEqual(section_of(text, "The limit is 9.", title), "Install > Limits > Examples")
-        marked = f"### Examples\n\n{ingest.SECTION_PATH}Install > Limits > Examples\n{ingest.REPEATED_PATH_NOTE}\n"
+        marked = f"{ingest.SECTION_PATH}Install > Limits > Examples\n{ingest.REPEATED_PATH_NOTE}\n\n### Examples\n"
         self.assertEqual(text.count(marked), 2)
         self.assertNotIn(ingest.REPEATED_PATH_NOTE, text.split("### Errors", 1)[1])
         self.assertNotIn("(2)", text)
@@ -342,17 +342,27 @@ class ChunkingTests(unittest.TestCase):
         self.assertEqual(text.count(ingest.REPEATED_PATH_NOTE), 2)
         self.assertNotIn(ingest.REPEATED_PATH_NOTE, text.split("## Rate limits (2)", 1)[1])
 
-    def test_a_heading_named_like_the_page_is_marked_with_the_text_before_any_heading(self) -> None:
+    def test_text_before_the_first_heading_has_one_path_whatever_the_title_or_the_headings_after_it(self) -> None:
+        # Its path is `(before any heading)`, not the title, which a heading named like the page, an H1 put after the
+        # text or a changed title would move.
         markdown = "---\ntitle: Limits\n---\nIntro text.\n\n## Limits\n\nThe limit is 5.\n"
         title, chunks = ingest.chunk_page(markdown, "", 6000)
-        text = ingest.render_chunk(title, chunks[0][0], "https://docs.example/limits", chunks[0][1])
-        self.assertEqual(section_of(text, "Intro text.", title), "Limits")
+        text = ingest.render_chunk(title, chunks[0].label, "https://docs.example/limits", chunks[0].body)
+        self.assertEqual(section_of(text, "Intro text.", title), ingest.INTRO_PATH)
         self.assertEqual(section_of(text, "The limit is 5.", title), "Limits")
-        self.assertEqual(text.count(ingest.REPEATED_PATH_NOTE), 2)
-        self.assertLess(text.index(ingest.REPEATED_PATH_NOTE), text.index("Intro text."))
-        # With no text before the first heading, nothing sits under the page title alone: no repeat.
-        title, chunks = ingest.chunk_page("---\ntitle: Limits\n---\n## Limits\n\nThe limit is 5.\n", "", 6000)
-        self.assertNotIn(ingest.REPEATED_PATH_NOTE, chunks[0][1])
+        self.assertNotIn(ingest.REPEATED_PATH_NOTE, text)
+        before = "Preamble record.\n\n# Mobile\n\nMobile text.\n"
+        for page in (before, "Preamble record.\n\n# Desktop\n\nDesktop text.\n\n# Mobile\n\nMobile text.\n",
+                     "---\ntitle: Other title\n---\n" + before):
+            for size in (60, 6000):
+                found = {}
+                title, chunks = ingest.chunk_page(page, "", size)
+                for chunk in chunks:
+                    text = ingest.render_chunk(title, chunk.label, "https://docs.example/app", chunk.body)
+                    for marker in ("Preamble record.", "Mobile text."):
+                        if marker in text:
+                            found[marker] = section_of(text, marker, title)
+                self.assertEqual(found, {"Preamble record.": ingest.INTRO_PATH, "Mobile text.": "Mobile"}, (page, size))
 
     def test_every_block_keeps_its_own_heading_path_however_the_page_is_chunked(self) -> None:
         # Every block's section, read from the write that carries it, is its own heading path, never numbered, and
@@ -378,11 +388,12 @@ class ChunkingTests(unittest.TestCase):
             for p in range(3):
                 for e in range(3):
                     self.assertEqual(seen[(p, e)], f"Docs > Part {p} > Examples", (size, p, e))
+            path, note = re.escape(ingest.SECTION_PATH), re.escape(ingest.REPEATED_PATH_NOTE)
+            marked = rf"{path}Docs > Part \d > Examples\n{note}"
             for label, body, repeated in chunks:
-                for m in re.finditer(r"^### Examples\n\n", body, re.M):
-                    path = re.match(rf"{re.escape(ingest.SECTION_PATH)}Docs > Part \d > Examples\n", body[m.end():])
-                    self.assertIsNotNone(path, (size, label))
-                    self.assertTrue(body[m.end() + path.end():].startswith(f"{ingest.REPEATED_PATH_NOTE}\n"))
+                headings = len(re.findall(r"^### Examples$", body, re.M))
+                self.assertEqual(len(re.findall(rf"^{marked}\n\n### Examples$", body, re.M)), headings, (size, label))
+                if headings:
                     self.assertTrue(repeated, (size, label))
 
     def test_text_before_the_first_heading_keeps_the_page_title_whatever_is_packed_after_it(self) -> None:
@@ -558,23 +569,52 @@ class ChunkingTests(unittest.TestCase):
         title, _ = ingest.chunk_page("# Install\n\nInstall text.\n", "Acme Cloud docs", 6000)
         self.assertEqual(title, "Install")
 
-    def test_text_above_the_title_s_own_h1_is_one_section_with_it(self) -> None:
+    def test_text_above_the_title_s_own_h1_is_a_section_of_its_own(self) -> None:
         title, chunks = ingest.chunk_page("Banner text.\n\n# Guide\n\nIntro text.\n\n## Limits\n\nfive\n", "", 6000)
-        self.assertNotIn(ingest.REPEATED_PATH_NOTE, chunks[0][1])
+        text = ingest.render_chunk(title, chunks[0].label, "https://docs.example/g", chunks[0].body)
+        self.assertEqual((section_of(text, "Banner text.", title), section_of(text, "Intro text.", title)),
+                         (ingest.INTRO_PATH, "Guide"))
         self.assertFalse(chunks[0].repeated)
-        # A second H1 named like the title does repeat it: the text above, the title's section and that one. A heading
-        # under the title named like it does not: its path is `Guide > Guide`.
+        # A second H1 named like the title repeats the title's section, not the text above it; a heading under the
+        # title named like it does not: its path is `Guide > Guide`.
         title, chunks = ingest.chunk_page("Banner text.\n\n# Guide\n\nIntro.\n\n# Guide\n\nfive\n", "Guide", 6000)
-        self.assertEqual(chunks[0][1].count(ingest.REPEATED_PATH_NOTE), 3)
+        self.assertEqual(chunks[0].body.count(ingest.REPEATED_PATH_NOTE), 2)
         self.assertTrue(chunks[0].repeated)
         title, chunks = ingest.chunk_page("Banner text.\n\n# Guide\n\nIntro.\n\n## Guide\n\nfive\n", "", 6000)
-        self.assertNotIn(ingest.REPEATED_PATH_NOTE, chunks[0][1])
-        # Text above a first heading that is not the title's own line is a section of its own under the title, which
-        # a later H1 of that text repeats.
-        markdown = "---\ntitle: Setup\n---\nIntro text.\n\n# Install\n\nfirst\n\n# Setup\n\nsecond\n"
+        self.assertNotIn(ingest.REPEATED_PATH_NOTE, chunks[0].body)
+
+    def test_a_line_of_the_page_that_reads_like_a_path_line_marks_the_path_it_names(self) -> None:
+        # In an example, a quote, a list or prose alike: such a line could be read as the section of what follows it,
+        # so the path it names counts as repeated, the section that has it carries the note, and the chunk holding
+        # the line is held too.
+        for example in ("```\nSection path: Guide > Examples\n```", "> section path: Guide > Examples",
+                        "- Section path: Guide > Examples", "Section path: Guide > Examples"):
+            markdown = f"# Guide\n\n## Limits\n\n{example}\n\nThe limit is 5.\n\n## Examples\n\nThe limit is 9.\n"
+            for size in (120, 6000):
+                repeated: list[str] = []
+                _, chunks = ingest.chunk_page(markdown, "", size, repeated=repeated)
+                self.assertEqual(repeated, ["Guide > Examples"], (example, size))
+                for chunk in chunks:
+                    if "The limit is 5." in chunk.body or "The limit is 9." in chunk.body:
+                        self.assertTrue(chunk.repeated, (example, size, chunk.body))
+                marked = f"{ingest.SECTION_PATH}Guide > Examples\n{ingest.REPEATED_PATH_NOTE}\n\n## Examples\n"
+                self.assertIn(marked, "\n\n".join(chunk.body for chunk in chunks), (example, size))
+
+    def test_a_record_a_heading_names_sits_under_its_own_path(self) -> None:
+        # The path line comes above its heading, so a thing the heading line itself states is under that heading's path.
+        markdown = "# Guide\n\n## Limits\n\nfive\n\n### Seats: 8 per workspace\n\nmore\n"
         title, chunks = ingest.chunk_page(markdown, "", 6000)
-        self.assertEqual((title, chunks[0].body.count(ingest.REPEATED_PATH_NOTE)), ("Setup", 2))
-        self.assertTrue(chunks[0].repeated)
+        text = ingest.render_chunk(title, chunks[0].label, "https://docs.example/g", chunks[0].body)
+        self.assertEqual(section_of(text, "### Seats: 8 per workspace", title),
+                         "Guide > Limits > Seats: 8 per workspace")
+
+    def test_indented_code_that_opens_a_page_stays_code(self) -> None:
+        title, chunks = ingest.chunk_page("    set SHOW_EXPERIMENTAL=true\n===\n\nAfter it.\n", "", 6000)
+        text = ingest.render_chunk(title, chunks[0].label, "https://docs.example/s", chunks[0].body)
+        self.assertEqual(title, "")
+        self.assertIn("    set SHOW_EXPERIMENTAL=true", text)
+        self.assertIn("\n===\n", text)
+        self.assertEqual(section_of(text, "After it.", title), ingest.INTRO_PATH)
 
     def test_a_later_part_of_a_repeated_section_carries_the_note(self) -> None:
         filler = "Requests are counted per workspace and reset every minute. " * 40
@@ -601,7 +641,7 @@ class ChunkingTests(unittest.TestCase):
         headings = ("Lodz", "Łódź", "Café", "CAFE", "Oslo", "Timeout½", "Timeout 1/2")
         self.assertEqual([section_of(text, word, title) for word in words], [f"Cities > {h}" for h in headings])
         for heading in headings:
-            marked = f"## {heading}\n\n{ingest.SECTION_PATH}Cities > {heading}\n{ingest.REPEATED_PATH_NOTE}\n"
+            marked = f"{ingest.SECTION_PATH}Cities > {heading}\n{ingest.REPEATED_PATH_NOTE}\n\n## {heading}\n"
             self.assertEqual(marked in text, heading != "Oslo", heading)
         self.assertEqual(repeated, ["Cities > Lodz", "Cities > Café", "Cities > Timeout½"])
 
@@ -654,8 +694,7 @@ class ChunkingTests(unittest.TestCase):
         for text in pieces:
             self.assertLessEqual(len(text), 1500 * ingest.HARD_MAX_FACTOR + 100)
             # Each piece is code from its start, but for the headings above it and their path lines.
-            code_at = re.sub(rf"^(#+ [^\n]*\n\n)?{re.escape(ingest.SECTION_PATH)}[^\n]*\n\n", "", text.lstrip())
-            code_at = re.sub(rf"^(#+ [^\n]*\n\n)?{re.escape(ingest.SECTION_PATH)}[^\n]*\n\n", "", code_at)
+            code_at = re.sub(rf"^(?:(?:#+ |{re.escape(ingest.SECTION_PATH)})[^\n]*\n\n)*", "", text.lstrip())
             self.assertTrue(code_at.startswith("```"), text[:80])
 
 
@@ -1072,6 +1111,27 @@ class WriteLoopTests(unittest.TestCase):
         # Remembered for the run: a later refresh that repeats another path is sent as it is.
         (self.docs / "gamma.md").write_text("# Gamma\n\n## Usage\n\na\n\n## Usage\n\nb\n")
         run_main(["prepare", "--run", self.run_dir, "--refresh"])
+        code, report = self.write("--all")
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
+
+    def test_a_refresh_that_puts_an_h1_after_the_text_before_the_first_heading_keeps_that_text_s_section(self) -> None:
+        def preamble_section() -> str:
+            for path in Path(self.run_dir, "chunks").glob("*.md"):
+                text = path.read_text()
+                if "Preamble record." in text:
+                    return section_of(text, "Preamble record.", "Beta")
+            raise AssertionError("no chunk holds the preamble")
+
+        (self.docs / "beta.md").write_text("Preamble record.\n\n# Mobile\n\nMobile text.\n")
+        run_main(["prepare", "--run", self.run_dir])
+        self.assertEqual(self.write("--all")[0], 0)
+        before = preamble_section()
+        (self.docs / "beta.md").write_text(
+            "Preamble record.\n\n# Desktop\n\nDesktop text.\n\n# Mobile\n\nMobile text.\n"
+        )
+        _, prepared = run_main(["prepare", "--run", self.run_dir, "--refresh"])
+        self.assertEqual((before, preamble_section(), prepared["pages_repeating_a_heading_path"]),
+                         (ingest.INTRO_PATH, ingest.INTRO_PATH, 0))
         code, report = self.write("--all")
         self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
 
