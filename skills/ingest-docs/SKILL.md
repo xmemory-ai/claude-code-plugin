@@ -284,14 +284,18 @@ A primary key is a **unique constraint**: two mentions with the same key values 
     and `/rate-limits`, read as one to xmemory: `prepare` lists them under `shared_sources` and
     `write` holds their chunks as it holds a repeated path, below; so are pages whose sources
     differ in punctuation alone, `/v1.10` and `/v11.0`, which xmemory may tell apart; if two are
-    one page, leave all but one out with `--exclude =URL`, its exact URL, and prepare again);
+    one page, leave all but one out with `--exclude =URL`, its exact URL, and prepare again,
+    repeating the run's earlier excludes with it, since a new `--exclude` replaces them);
   - `section`: the section the thing sits in, as the chunk names it: the nearest `Section path:`
     line above it in the chunk's text, without that label (the chunk writes one above every
     heading, a thing the heading itself names included, above the text before the page's first
     heading, `(before any heading)`, at the start of a part that begins inside a section, and again
-    after any of the page's own text that reads like one, with the section's full path,
-    `Install > API > Limits > Mobile > Examples`). A `Section path:` line inside a code block, a
-    quote, a list or a table, or in a heading's own text, is the page's text, never the section.
+    after any of the page's own text that reads like one, a line of a paragraph, list, quote or
+    table included, with the section's full path, `Install > API > Limits > Mobile > Examples`). A
+    `Section path:` line counts only when it stands on a line of its own and a blank line or the
+    line `(This heading path appears more than once on this page.)` follows it, as every line the
+    chunk writes does; one inside a code block, a quote, a list or a table, or in a heading's own
+    text, is the page's text, never the section.
     A heading's own title is not enough: two sections of one page often share one
     (`Mobile > Examples` and `Desktop > Examples`).
 
@@ -563,7 +567,8 @@ the Console shows what the run used.
   write names, for the keys it read then: while a later `write` reads other keys, or cannot read
   the schema, the chunks are held again. A chunk marked `shared_source` comes from a page whose
   `Source:` line xmemory may read as another page's (`shared_sources` in `prepare`; one page twice
-  → `--exclude =URL`). `status` counts them, by the keys the newest `write` read.
+  → `--exclude =URL`, with the run's earlier excludes, which it replaces). `status` counts them, by
+  the keys the newest `write` read.
 - **`pending`** — still processing when the wait ran out; the same command checks them again
   without resending.
 - **`unknown`** — the script could not confirm the outcome (for example, the connection dropped
