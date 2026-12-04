@@ -39,6 +39,7 @@ import functools
 import hashlib
 import html
 import http.client
+import itertools
 import json
 import math
 import os
@@ -86,7 +87,10 @@ REPEATED_PATH_NEXT = (
     "tell apart: written as they are, those sections' records would share one key. Key every type keyed on its "
     "section on a value its records state as well, such as the thing's name, marked required (check the change "
     "with `xmemcli schema dry-run` first), then rerun with --repeated-paths-keyed, which the run remembers for "
-    "each instance it names"
+    "each instance it names while that instance's keys stay as they were then (a change to them, or a schema that "
+    "cannot be read, holds these chunks again until it is passed again). A chunk marked shared_source comes from a "
+    "page whose Source: line xmemory reads as another page's (prepare lists them under shared_sources): if the two "
+    "are one page, leave all but one out with --exclude and prepare again; otherwise the same keys allow for it"
 )
 # Pause before asking again for a finished write's report, times the attempt.
 REPORT_RETRY_SECONDS = 5
@@ -860,8 +864,8 @@ MDX_IMPORT = re.compile(
 
 @dataclass
 class Block:
-    kind: str  # heading | fence | table | text
-    text: str  # as the page writes it; a heading's line or lines are followed by its path (`assign_paths`)
+    kind: str  # heading | fence | code (indented) | table | text
+    text: str  # as the page writes it; a heading's line or lines have its path line written above them (`assign_paths`)
     level: int = 0
     title: str = ""
     # A heading's text as the page writes it, anchors and invisible marks aside: what its section is named by.
@@ -873,6 +877,9 @@ class Block:
     generated: bool = False
     # A heading whose own lines hold what reads like a path line (`assign_paths`); other blocks are read per piece.
     quotes_path: bool = False
+    # The code blocks a list or a quote holds: each one's first line, the line after its last, and its kind (fence or
+    # code), counted in the block's own lines, so cutting the block never cuts them below the hard limit.
+    code: tuple[tuple[int, int, str], ...] = ()
 
     @property
     def opens(self) -> bool:
@@ -906,15 +913,24 @@ def markdown_parser() -> Any:
     return MarkdownIt("commonmark").enable("table")
 
 
-# The kind of block each top-level CommonMark block is to chunking; any other (a paragraph, list, quote, rule, indented
-# code or HTML) is text.
-BLOCK_KINDS = {"heading_open": "heading", "fence": "fence", "table_open": "table"}
+# The kind of block each CommonMark block is to chunking; any other top-level one (a paragraph, list, quote, rule or
+# HTML) is text, but for an HTML `<pre>` block, which is code.
+BLOCK_KINDS = {"heading_open": "heading", "fence": "fence", "code_block": "code", "table_open": "table"}
+PRE_BLOCK = re.compile(r"\s*<pre[\s>]", re.I)
+
+
+def code_kind(token: Any) -> str:
+    """`fence` or `code` for a block of code (fenced, indented, or an HTML `<pre>` block), else ''."""
+    if token.type in ("fence", "code_block"):
+        return BLOCK_KINDS[token.type]
+    return "code" if token.type == "html_block" and PRE_BLOCK.match(token.content) else ""
 
 
 def parse_blocks(markdown: str) -> list[Block]:
-    """Split Markdown into its top-level blocks as CommonMark reads them: headings (ATX and Setext), fenced code,
-    tables and text. Each block is its source lines as the page writes them, so nothing a block holds is rewritten or
-    dropped; a line no block takes (a link reference definition) stays as text where it stands."""
+    """Split Markdown into its top-level blocks as CommonMark reads them: headings (ATX and Setext), code (fenced,
+    indented or `<pre>`), tables and text, a list or a quote noting the code blocks inside it. Each block is its
+    source lines as the page writes them, so nothing a block holds is rewritten or dropped; a line no block takes (a
+    link reference definition) stays as text where it stands."""
     lines = markdown.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     tokens = markdown_parser().parse("\n".join(lines))
     blocks: list[Block] = []
@@ -940,13 +956,18 @@ def parse_blocks(markdown: str) -> list[Block]:
             source.pop()
         if not source:
             continue
-        kind = BLOCK_KINDS.get(token.type, "text")
+        kind = BLOCK_KINDS.get(token.type) or code_kind(token) or "text"
         if kind == "heading":
             inline = tokens[i + 1].content
             blocks.append(Block("heading", "\n".join(source), int(token.tag[1:]), clean_heading(inline),
                                 source_heading(inline)))
         else:
-            blocks.append(Block(kind, "\n".join(source)))
+            inner = itertools.takewhile(lambda t: t.level > 0, tokens[i + 1 :])
+            code = tuple(
+                (t.map[0] - start, min(t.map[1], start + len(source)) - start, code_kind(t))
+                for t in inner if code_kind(t) and t.map is not None
+            )
+            blocks.append(Block(kind, "\n".join(source), code=code if kind == "text" else ()))
     text_lines(taken, len(lines))
     return blocks
 
@@ -1039,9 +1060,11 @@ def expand_oversize(blocks: list[Block], max_chars: int) -> list[Block]:
     """Break single blocks that cannot fit.
 
     A table is cut between rows with its header repeated. A code block stays whole up to
-    HARD_MAX_FACTOR x max_chars and is cut between lines beyond that. A single row or line longer
-    than that is cut mid-line: the last resort that keeps every write a sendable size. Each piece
-    keeps the heading path of the block it was cut from.
+    HARD_MAX_FACTOR x max_chars and is cut between lines beyond that, a fenced one with its fence
+    lines around each piece; so does a code block inside a list or a quote, which is cut around
+    the code it holds. A single row or line longer than that is cut mid-line: the last resort that
+    keeps every write a sendable size. Each piece keeps the heading path of the block it was cut
+    from.
     """
     hard_max = max_chars * HARD_MAX_FACTOR
     out: list[Block] = []
@@ -1078,11 +1101,35 @@ def expand_oversize(blocks: list[Block], max_chars: int) -> list[Block]:
                     piece = []
                 piece.append(code_line)
             out.append(replace(block, text="\n".join([opener] + piece + [closer])))
+        elif block.kind == "code":
+            out.extend(replace(block, text=t) for t in split_text(block.text, hard_max))
+        elif block.kind == "text" and block.code:
+            out.extend(expand_oversize(around_code(block), max_chars))
         elif block.kind == "text":
             out.extend(replace(block, text=t) for t in split_text(block.text, max_chars))
         else:
             out.append(block)
     return out
+
+
+def around_code(block: Block) -> list[Block]:
+    """A list or a quote too long for one chunk, as the stretches of text between the code blocks it holds and those
+    code blocks, each as a block of its own kind; a stretch with nothing but blank or quote-marker lines is left out."""
+    lines = block.text.split("\n")
+    pieces: list[Block] = []
+    at = 0
+    for start, end, kind in [*block.code, (len(lines), len(lines), "")]:
+        text = lines[at:start]
+        while text and re.fullmatch(r"[\s>]*", text[0]):
+            text.pop(0)
+        while text and re.fullmatch(r"[\s>]*", text[-1]):
+            text.pop()
+        if text:
+            pieces.append(replace(block, text="\n".join(text), code=()))
+        if kind:
+            pieces.append(replace(block, kind=kind, text="\n".join(lines[start:end]), code=()))
+        at = max(at, end)
+    return pieces
 
 
 def split_text(text: str, max_chars: int) -> list[str]:
@@ -1303,6 +1350,13 @@ def match_key(text: str) -> str:
     `x`, which this reads as `h`. The price is that some names xmemory tells apart (`rate limits`, `rate-limits`) fold
     alike too."""
     return "".join(_match_letters(char) for char in text)
+
+
+def source_key(source: str) -> str:
+    """A page's `Source:` line as xmemory's key matching may read it: each letter and digit folded as `match_key` folds
+    it, every other character kept, so two sources that differ only in case or accents (`/API`, `/api`) read alike
+    while `/v1.10` and `/v11.0` stay apart."""
+    return "".join(_match_letters(c) if unicodedata.category(c)[0] in "LMN" else c for c in source.strip())
 
 
 # The line the chunker writes above every heading, at the start of the text before the page's first heading, and at the
@@ -1598,6 +1652,15 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
                 # instance's keys are said to allow for that.
                 "repeated": repeated_path,
             })
+    # Two pages whose `Source:` lines xmemory reads as one give a key on `[source_url, section]` the same value for two
+    # sections of one path: every chunk of such pages is held as a repeated path is, and the report names them.
+    by_source: dict[str, dict[str, str]] = {}
+    for row in manifest:
+        by_source.setdefault(source_key(row["url"]), {})[row["page"]] = row["url"]
+    shared = {key: list(pages.values()) for key, pages in by_source.items() if len(pages) > 1}
+    for row in manifest:
+        if source_key(row["url"]) in shared:
+            row.update(repeated=True, shared_source=True)
     for stale in run.chunk_dir.glob("*.md"):
         if stale.stem not in used_ids:
             stale.unlink()
@@ -1625,6 +1688,9 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
         # records state there (SKILL.md, "Keys: settle them in the pilot").
         "pages_repeating_a_heading_path": len(repeated_pages),
         "repeated_heading_paths": repeated_pages[:20],
+        # Pages whose `Source:` lines xmemory reads as one (`source_key`): held like a repeated path (SKILL.md, Keys).
+        "pages_sharing_a_source": sum(len(urls) for urls in shared.values()),
+        "shared_sources": [urls[:10] for urls in shared.values()][:20],
         "max_chars": max_chars,
         "manifest": str(run.manifest),
     })
@@ -1895,7 +1961,7 @@ class Writer:
         self.stop = threading.Event()
         self.stop_reason = ""
         self.lock = threading.Lock()
-        self.pk_cache: dict[str, dict[str, list[str]]] = {}
+        self.pk_cache: dict[str, dict[str, list[str]] | None] = {}
 
     def log(
         self, task: Task, status: str, write_id: str | None = None, error: str = "",
@@ -2120,21 +2186,25 @@ class Writer:
 
     # -- pilot ---------------------------------------------------------------------------
 
-    def primary_keys(self, instance: str) -> dict[str, list[str]]:
+    def key_definitions(self, instance: str) -> dict[str, list[str]] | None:
+        """Each object's primary key in the instance's schema, or None when the schema cannot be read."""
         with self.lock:
             if instance in self.pk_cache:
                 return self.pk_cache[instance]
-        keys: dict[str, list[str]] = {}
         result = self.cli.run(["schema", "get", instance], timeout=60)
         schema: Any = result.doc if isinstance(result.doc, dict) else {}
         schema = schema.get("data_schema", schema)
         objects = schema.get("objects") if isinstance(schema, dict) else None
-        for name, obj in (objects.items() if isinstance(objects, dict) else []):
-            if isinstance(obj, dict) and isinstance(obj.get("primary_key"), list):
-                keys[name] = [str(k) for k in obj["primary_key"]]
+        keys = None if not isinstance(objects, dict) else {
+            name: [str(k) for k in obj["primary_key"]]
+            for name, obj in objects.items() if isinstance(obj, dict) and isinstance(obj.get("primary_key"), list)
+        }
         with self.lock:
             self.pk_cache[instance] = keys
         return keys
+
+    def primary_keys(self, instance: str) -> dict[str, list[str]]:
+        return self.key_definitions(instance) or {}
 
     def tokens_used(self, trace_id: str) -> tuple[float | None, str]:
         """The xmemory tokens one write used, from its trace: (tokens, error).
@@ -2362,9 +2432,15 @@ def summarise_changes(changes: Any, primary_keys: dict[str, list[str]]) -> dict[
 # The outcomes after which a write may be stored, or is: the newest attempt with one of them is what the instance holds.
 MAY_HOLD = ("completed", "queued", "pending", "sending", "unknown")
 # The rows of the instance log (`Run.instance_log`): a `write` that named the instance, and a `write
-# --repeated-paths-keyed` that told the run the instance's keys allow for repeated heading paths.
+# --repeated-paths-keyed` that told the run the instance's keys allow for repeated heading paths. Each carries the
+# instance's key definitions as that write read them (`keys`, null when the schema could not be read), if it read them.
 NAMED = "named"
 REPEATS_KEYED = "repeated_paths_keyed"
+
+
+def keys_text(keys: dict[str, list[str]] | None) -> str | None:
+    """Key definitions in one spelling, objects and each key's fields in order, so equal definitions compare equal."""
+    return None if keys is None else json.dumps({name: sorted(fields) for name, fields in keys.items()}, sort_keys=True)
 
 
 @dataclass(eq=False)
@@ -2391,8 +2467,8 @@ class ChunkState:
 
 class WriteLog:
     """The run's logs read back, for `write`, `status` and `--mark-stored` alike: each instance's attempts at each
-    chunk, in the order they were sent (`Run.state`), the instances a `write` named and those told their keys allow
-    for repeated heading paths (`Run.instance_log`).
+    chunk, in the order they were sent (`Run.state`), the instances a `write` named and those whose keys allow for
+    repeated heading paths (`Run.instance_log`): told so under key definitions that are still the newest a write read.
 
     A row belongs to the attempt that sent its write: one with a write id to the attempt with that id, or to the newest
     attempt of its text still being sent; one without to the newest attempt of its text. Anything else starts one.
@@ -2401,12 +2477,22 @@ class WriteLog:
     def __init__(self, run: Run) -> None:
         self.attempts: dict[tuple[str, str], list[Attempt]] = {}
         self.instances: list[str] = []
-        self.repeats_keyed: set[str] = set()
+        # The newest key definitions a write read for each instance, and those each was told allow for repeats under:
+        # told under definitions changed since, or unread, the run counts that for nothing.
+        keys: dict[str, str | None] = {}
+        told: dict[str, set[str | None]] = {}
         # An instance id is read in one spelling, so rows a run logged under another are the same instance's.
         for row in read_jsonl(run.instance_log):
-            self.name(row["instance"].lower())
+            instance = row["instance"].lower()
+            self.name(instance)
+            if "keys" in row:
+                keys[instance] = keys_text(row["keys"])
             if row["status"] == REPEATS_KEYED:
-                self.repeats_keyed.add(row["instance"].lower())
+                told.setdefault(instance, set()).add(keys_text(row.get("keys")))
+        self.repeats_keyed = {
+            instance for instance, under in told.items()
+            if keys.get(instance) is not None and keys.get(instance) in under
+        }
         for row in read_jsonl(run.state):
             self.add({**row, "instance": row["instance"].lower()})
 
@@ -2592,11 +2678,17 @@ def refused_entry(chunk: str, instance: str, row: dict[str, Any]) -> dict[str, A
 def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Namespace) -> int:
     manifest = run.load_manifest()
     chunks = select_chunks(manifest, args)
+    writer = Writer(run, cli, args)
     # Each instance this write names is logged, so `status` lists it even when nothing is sent to it; so is each told
-    # here that its keys allow for repeated heading paths, since each instance has a schema of its own.
-    named = [{"at": now_iso(), "instance": i, "status": NAMED} for i in instances]
+    # here that its keys allow for repeated heading paths, since each instance has a schema of its own. Being told so
+    # holds only for the keys it was told under: they are read and logged for each instance told so, now or before,
+    # so keys changed since, or that cannot be read, release no chunk.
+    told = {row["instance"].lower() for row in read_jsonl(run.instance_log) if row["status"] == REPEATS_KEYED}
+    keys = {i: writer.key_definitions(i) for i in instances if args.repeated_paths_keyed or i in told}
+    named = [{"at": now_iso(), "instance": i, "status": NAMED, **({"keys": keys[i]} if i in keys else {})}
+             for i in instances]
     if args.repeated_paths_keyed:
-        named += [{"at": now_iso(), "instance": i, "status": REPEATS_KEYED} for i in instances]
+        named += [{"at": now_iso(), "instance": i, "status": REPEATS_KEYED, "keys": keys[i]} for i in instances]
     append_log(run.instance_log, named)
     log = WriteLog(run)
     tasks: list[Task] = []
@@ -2629,11 +2721,11 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
             elif step == "hold_repeated":
                 counts[instance]["held_repeated_path"] += 1
                 held_repeated.append({"chunk": chunk["id"], "instance": instance, "page": chunk["url"],
-                                      "section": chunk["section"]})
+                                      "section": chunk["section"],
+                                      **({"shared_source": True} if chunk.get("shared_source") else {})})
             else:
                 resume = state.attempt.write_id if step == "follow" and state.attempt is not None else None
                 tasks.append(Task(chunk, instance, resume))
-    writer = Writer(run, cli, args)
     total = len(tasks)
     progress(f"[write] {total} writes to send ({'pilot' if args.sync else 'bulk'}, {args.concurrency} at a time)")
     started = time.monotonic()
@@ -3036,7 +3128,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--repeated-paths-keyed", action="store_true",
         help="Send chunks with a heading path their page repeats: every type keyed on its section is keyed on a "
-             "value its records state as well, in each --instance named. Remembered for those instances",
+             "value its records state as well, in each --instance named. Remembered for those instances while "
+             "their keys stay as they were",
     )
     p.add_argument(
         "--mark-stored", action="store_true",

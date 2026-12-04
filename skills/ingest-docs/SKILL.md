@@ -195,8 +195,9 @@ uv run <ingest> prepare --run <run>
 Nothing is sent to xmemory here. The script splits each page on its headings — one chunk per
 page when it fits, else per section, else per subsection — packs small neighbouring sections
 together, and caps chunks at 6,000 characters. It never splits a table row (a long table is cut
-between rows with its header repeated), and keeps a code block whole unless it alone runs past
-18,000 characters, when it is cut between lines. Every chunk starts with its context:
+between rows with its header repeated), and keeps a code block whole, one inside a list or a
+quote included, unless it alone runs past 18,000 characters, when it is cut between lines. Every
+chunk starts with its context:
 
 ```
 Page: <title> > Section: <path>
@@ -275,7 +276,10 @@ A primary key is a **unique constraint**: two mentions with the same key values 
   combination that is (`[product, version]`). For a thing a section of a page introduces, with no
   such value, key on where it is introduced, `[source_url, section]`, two required text fields
   described as:
-  - `source_url`: the chunk's `Source:` line, as written;
+  - `source_url`: the chunk's `Source:` line, as written (two pages whose `Source:` lines differ
+    only in case or accents, `/API` and `/api`, read as one to xmemory: `prepare` lists them under
+    `shared_sources` and `write` holds their chunks as it holds a repeated path, below; if they
+    are one page, leave all but one out with `--exclude` and prepare again);
   - `section`: the section the thing sits in, as the chunk names it: the nearest `Section path:`
     line above it in the chunk's text, without that label (the chunk writes one above every
     heading, a thing the heading itself names included, above the text before the page's first
@@ -307,7 +311,8 @@ A primary key is a **unique constraint**: two mentions with the same key values 
   section's key, and the chunk's other records are stored. `write` holds every chunk with a
   repeated path until it is told the keys allow for it: pass `--repeated-paths-keyed` once the
   keys are settled so (the run remembers it for each `--instance` that write names, since each
-  instance has a schema of its own).
+  instance has a schema of its own, while that instance's keys stay as they were: a later change
+  to them, or a schema `write` cannot read, holds those chunks again until it is passed again).
 - **Settle keys in the pilot.** A key can never be removed later, and changing one needs the
   stored records to be distinct under the new key — `xmemcli schema dry-run` says whether they
   are. A documentation corpus mentions the same things in many sections, so the pilot is the
@@ -547,7 +552,9 @@ the Console shows what the run used.
   `held_repeated_path_next`. Key every type keyed on its section on a value its records state as
   well ([Keys](#keys-settle-them-in-the-pilot); check the change with `xmemcli schema dry-run`),
   then write again with `--repeated-paths-keyed`, which the run remembers for the instances that
-  write names. `status` counts them.
+  write names while their keys stay as they were. A chunk marked `shared_source` comes from a
+  page whose `Source:` line xmemory reads as another page's (`shared_sources` in `prepare`).
+  `status` counts them, by the keys the newest `write` read.
 - **`pending`** — still processing when the wait ran out; the same command checks them again
   without resending.
 - **`unknown`** — the script could not confirm the outcome (for example, the connection dropped
