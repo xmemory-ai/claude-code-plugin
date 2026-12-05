@@ -1631,11 +1631,11 @@ class WriteLoopTests(unittest.TestCase):
         code, report = self.write("--all", "--repeated-paths-keyed")
         self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
         self.assertEqual(self.calls("--no-wait"), sent + 1)
-        # Remembered for the run: a later refresh that repeats another path is sent as it is.
+        # Not remembered: a later refresh that repeats another path is held again until a write passes the flag.
         (self.docs / "gamma.md").write_text("# Gamma\n\n## Usage\n\na\n\n## Usage\n\nb\n")
         run_main(["prepare", "--run", self.run_dir, "--refresh"])
         code, report = self.write("--all")
-        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
+        self.assertEqual((code, report["instances"][INSTANCE]["held_repeated_path"]), (1, 1))
 
     def test_a_refresh_that_puts_an_h1_after_the_text_before_the_first_heading_keeps_that_text_s_section(self) -> None:
         def preamble_section() -> str:
@@ -1698,8 +1698,8 @@ class WriteLoopTests(unittest.TestCase):
         self.assertEqual((mine["completed"], mine["refused"]), (1, 0))
 
     def test_keys_that_allow_for_repeated_paths_are_told_per_instance(self) -> None:
-        # Each instance has its own schema: --repeated-paths-keyed releases the held chunks of the instances it names,
-        # and only theirs, in write and in status alike.
+        # Each instance has its own schema: --repeated-paths-keyed releases, on its own write, the held chunks of the
+        # instances that write names, and only theirs; a later write and status hold the others still.
         (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n")
         run_main(["prepare", "--run", self.run_dir])
         both = ["write", "--run", self.run_dir, "--xmemcli", self.fake, "--instance", INSTANCE, "--instance", OTHER,
@@ -1719,9 +1719,9 @@ class WriteLoopTests(unittest.TestCase):
         self.assertEqual((mine["held_repeated_path"], other["held_repeated_path"]), (0, 1))
 
     def test_keys_that_allowed_for_repeated_paths_and_changed_since_no_longer_do(self) -> None:
-        # Told under `[source_url, section, name]` that the keys allow for repeated paths, the run must not take that
-        # for the keys changed later to `[source_url, section]`, which a page that repeats a path breaks: a refresh
-        # that adds a third `Limits` is held, in write and in status, until the run is told so under the new keys.
+        # Told on one write, under `[source_url, section, name]`, that the keys allow for repeated paths, the run must
+        # not take that for the keys changed later to `[source_url, section]`, which a page that repeats a path breaks:
+        # a refresh that adds a third `Limits` is held, in write and in status, until a write is told so again.
         self.schema(Limit=["source_url", "section", "name"])
         repeated = "# Beta\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n"
         (self.docs / "beta.md").write_text(repeated)
@@ -1738,22 +1738,6 @@ class WriteLoopTests(unittest.TestCase):
         _, status = run_main(["status", "--run", self.run_dir])
         self.assertEqual(status["instances"][INSTANCE]["held_repeated_path"], 1)
         code, report = self.write("--all", "--repeated-paths-keyed")
-        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
-
-    def test_keys_that_cannot_be_read_allow_for_no_repeated_path(self) -> None:
-        # Whether the keys are still those the run was told allow for repeated paths is known only by reading them:
-        # while the schema cannot be read, a repeated path is held, with --repeated-paths-keyed too.
-        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n")
-        run_main(["prepare", "--run", self.run_dir])
-        self.assertEqual(self.write("--all", "--repeated-paths-keyed")[0], 0)
-        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 6.\n\n## Limits\n\nThe limit is 9.\n")
-        run_main(["prepare", "--run", self.run_dir, "--refresh"])
-        self.mode("schema_unreadable")
-        for extra in ((), ("--repeated-paths-keyed",)):
-            code, report = self.write("--all", *extra)
-            self.assertEqual((code, report["instances"][INSTANCE]["held_repeated_path"]), (1, 1), extra)
-        self.mode("ok")
-        code, report = self.write("--all")
         self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
 
     def test_status_lists_every_instance_a_write_named_even_with_nothing_sent(self) -> None:
@@ -2093,10 +2077,10 @@ class WriteLoopTests(unittest.TestCase):
         self.assertEqual(report["instances"][INSTANCE]["completed"], 1)
         self.assertEqual(report["instances"][INSTANCE]["unknown"], 0)
 
-    def test_a_followed_write_sends_no_fresh_copy_of_a_repeated_path_the_keys_no_longer_allow(self) -> None:
-        # A repeated chunk queued under keys that allowed for it, still in flight when the keys change: --force follows
-        # its id, reports what became of that write, and sends no fresh copy, since the keys now read no longer allow
-        # for the repeat; a followed id too old to look up is reported, and logged, as unknown.
+    def test_a_followed_write_sends_no_fresh_copy_of_a_repeated_path_its_write_does_not_acknowledge(self) -> None:
+        # A repeated chunk queued by a write that acknowledged it, still in flight on a later write that does not:
+        # --force follows its id, reports what became of that write, and sends no fresh copy, held for the repeat; a
+        # followed id too old to look up is reported, and logged, as unknown.
         for status_mode, followed in (("ok", "completed"), ("status_not_found", "unknown")):
             with self.subTest(followed):
                 self.setUp()
@@ -2108,7 +2092,6 @@ class WriteLoopTests(unittest.TestCase):
                 [held] = [row["id"] for row in manifest if row["repeated"]]
                 self.mode("pending")
                 self.write("--chunks", held, "--repeated-paths-keyed", "--sync", "--status-timeout", "1")
-                self.schema(Limit=["source_url", "section"])
                 self.mode(status_mode)
                 code, report = self.write("--chunks", held, "--force", "--sync")
                 mine = report["instances"][INSTANCE]
@@ -2117,6 +2100,35 @@ class WriteLoopTests(unittest.TestCase):
                 _, status = run_main(["status", "--run", self.run_dir])
                 self.assertEqual(status["instances"][INSTANCE]["pending"], 0)
                 self.tearDown()
+
+    def test_a_followed_write_sends_no_fresh_copy_of_a_shared_source_its_write_does_not_acknowledge(self) -> None:
+        # As for a repeated path: --force follows the write in flight and holds the fresh copy of a page that shares
+        # its source with another, since this write does not acknowledge that.
+        self.add_url_pages(("https://d.example/API", "# A\n\nThe limit is 5.\n"),
+                           ("https://d.example/api", "# B\n\nThe limit is 9.\n"))
+        run_main(["prepare", "--run", self.run_dir])
+        manifest = ingest.read_jsonl(Path(self.run_dir, "manifest.jsonl"))
+        [shared] = [row["id"] for row in manifest if row["url"] == "https://d.example/API"]
+        self.mode("pending")
+        self.write("--chunks", shared, "--shared-sources-keyed", "--sync", "--status-timeout", "1")
+        self.mode("ok")
+        code, report = self.write("--chunks", shared, "--force", "--sync")
+        mine = report["instances"][INSTANCE]
+        self.assertEqual((code, mine["completed"], mine["held_shared_source"]), (1, 1, 1))
+        self.assertEqual(self.calls("--no-wait"), 1)
+
+    def test_a_forced_write_that_acknowledges_a_repeated_path_sends_its_fresh_copy(self) -> None:
+        # The flag on the forced write itself releases the fresh copy, once the write it follows has landed.
+        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n")
+        run_main(["prepare", "--run", self.run_dir])
+        [held] = [row["id"] for row in ingest.read_jsonl(Path(self.run_dir, "manifest.jsonl")) if row["repeated"]]
+        self.mode("pending")
+        self.write("--chunks", held, "--repeated-paths-keyed", "--sync", "--status-timeout", "1")
+        self.mode("ok")
+        code, report = self.write("--chunks", held, "--force", "--sync", "--repeated-paths-keyed")
+        mine = report["instances"][INSTANCE]
+        self.assertEqual((code, mine["completed"], mine["held_repeated_path"]), (0, 1, 0))
+        self.assertEqual(self.calls("--no-wait"), 2)
 
     def test_a_chunk_that_cannot_be_read_keeps_what_was_written_of_it(self) -> None:
         # A read failure before anything is sent is no attempt at the text: the completed write still stands, so the
@@ -2163,14 +2175,13 @@ class WriteLoopTests(unittest.TestCase):
 
     def test_a_followed_refusal_is_reported_with_its_records_beside_the_held_copy(self) -> None:
         # The followed write was refused: the report gives that refusal, its records and its next step, and the fresh
-        # copy the keys no longer allow is held, with no second send.
+        # copy, which this write does not acknowledge, is held, with no second send.
         self.schema(Limit=["source_url", "section", "name"])
         (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n")
         run_main(["prepare", "--run", self.run_dir])
         [held] = [row["id"] for row in ingest.read_jsonl(Path(self.run_dir, "manifest.jsonl")) if row["repeated"]]
         self.mode("pending")
         self.write("--chunks", held, "--repeated-paths-keyed", "--sync", "--status-timeout", "1")
-        self.schema(Limit=["source_url", "section"])
         self.mode("refused")
         code, report = self.write("--chunks", held, "--force", "--sync")
         mine = report["instances"][INSTANCE]
@@ -2182,8 +2193,8 @@ class WriteLoopTests(unittest.TestCase):
 
     def test_pages_sharing_a_source_are_held_until_their_collision_is_acknowledged(self) -> None:
         # An acknowledgement of repeated paths releases no page whose source xmemory reads as another's: those are
-        # held on their own until --shared-sources-keyed, which holds only for the collisions it was given; a page that
-        # joins a collision later is held again.
+        # held on their own until a write passes --shared-sources-keyed, which releases them for that write alone; a
+        # page that joins a collision later is held again.
         self.add_url_pages(("https://d.example/API", "# Rate limits\n\n## Limits\n\nThe limit is 5.\n"))
         run_main(["prepare", "--run", self.run_dir])
         self.assertEqual(self.write("--all", "--repeated-paths-keyed")[0], 0)
@@ -2202,6 +2213,49 @@ class WriteLoopTests(unittest.TestCase):
         run_main(["prepare", "--run", self.run_dir])
         code, report = self.write("--all")
         self.assertEqual((code, report["instances"][INSTANCE]["held_shared_source"]), (1, 1))
+
+    def test_an_acknowledgement_holds_for_its_own_write_alone(self) -> None:
+        # Nothing is remembered: --repeated-paths-keyed and --shared-sources-keyed release the held chunks their own
+        # write sends, and only those. A later write without them holds a repeated path's changed text, whatever
+        # changed since (keys, the description or nothing), and every chunk of a shared source, of the collision a
+        # write acknowledged for one selected chunk and of one outside that selection alike; status counts them so.
+        self.add_url_pages(*[(f"https://d.example/{name}", f"# {name}\n\n## Limits\n\nThe limit is {n}.\n")
+                             for n, name in enumerate(("API", "api", "Guide", "guide"))])
+        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n")
+        run_main(["prepare", "--run", self.run_dir])
+        code, report = self.write("--all")
+        mine = report["instances"][INSTANCE]
+        self.assertEqual((code, mine["held_repeated_path"], mine["held_shared_source"]), (1, 1, 4))
+        manifest = ingest.read_jsonl(Path(self.run_dir, "manifest.jsonl"))
+        [repeated] = [row["id"] for row in manifest if row["repeated"]]
+        [shared] = [row["id"] for row in manifest if row["url"] == "https://d.example/API"]
+        code, report = self.write(
+            "--chunks", f"{repeated},{shared}", "--repeated-paths-keyed", "--shared-sources-keyed"
+        )
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 2))
+        sent = self.calls("--no-wait")
+        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 6.\n\n## Limits\n\nThe limit is 9.\n")
+        run_main(["prepare", "--run", self.run_dir])
+        code, report = self.write("--all")
+        mine = report["instances"][INSTANCE]
+        self.assertEqual((code, mine["held_repeated_path"], mine["held_shared_source"]), (1, 1, 3))
+        self.assertEqual(self.calls("--no-wait"), sent)
+        _, status = run_main(["status", "--run", self.run_dir])
+        mine = status["instances"][INSTANCE]
+        self.assertEqual((mine["held_repeated_path"], mine["held_shared_source"]), (1, 3))
+        code, report = self.write("--all", "--repeated-paths-keyed", "--shared-sources-keyed")
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 4))
+
+    def test_every_shared_source_is_listed_in_a_run_file_the_report_names(self) -> None:
+        # prepare's report shows at most 20 collisions, 10 pages each, and --shared-sources-keyed releases every one
+        # its write sends: the run file the report names lists them all, each with every page, so all can be checked.
+        groups = [[f"https://d.example/{case}{n}" for case in ("API", "api")] for n in range(20)]
+        groups.append([f"https://d.example/{'ratelimits'[:k].upper()}{'ratelimits'[k:]}" for k in range(11)])
+        self.add_url_pages(*[(url, f"# P{n}\n\nText {n}.\n") for n, urls in enumerate(groups) for url in urls])
+        _, prepared = run_main(["prepare", "--run", self.run_dir])
+        self.assertEqual((prepared["pages_sharing_a_source"], len(prepared["shared_sources"])), (51, 20))
+        listed = json.loads(Path(prepared["shared_sources_file"]).read_text())
+        self.assertEqual(sorted(sorted(urls) for urls in listed), sorted(sorted(urls) for urls in groups))
 
     def test_force_waits_for_a_write_still_in_flight_then_sends_again(self) -> None:
         self.mode("pending")

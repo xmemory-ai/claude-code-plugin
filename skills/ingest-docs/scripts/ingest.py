@@ -85,19 +85,19 @@ REPEATED_PATH_NEXT = (
     "these chunks hold a heading path their page uses for more than one section, which a key on its section cannot "
     "tell apart: written as they are, those sections' records would share one key. Key every type keyed on its "
     "section on a value its records state as well, such as the thing's name, marked required (check the change "
-    "with `xmemcli schema dry-run` first), then rerun with --repeated-paths-keyed, which the run remembers for "
-    "each instance it names, for the keys write read then (while a later write reads other keys, or cannot read "
-    "the schema, these chunks are held again; pass it again once the new keys allow for repeated paths too)"
+    "with `xmemcli schema dry-run` first), then pass --repeated-paths-keyed on the write that sends them. Nothing is "
+    "remembered: it releases them for that write alone, so pass it on a later write only while the instance's keys "
+    "still allow for repeated paths"
 )
 # What to do about a chunk held for a source it shares with another page; the report carries it when there is one.
 SHARED_SOURCE_NEXT = (
-    "these chunks come from pages whose Source: lines xmemory may read as one (prepare lists them under "
-    "shared_sources). If two are one page, leave all but one out with --exclude =URL, its exact URL, repeating the "
-    "run's earlier excludes with it since a new --exclude replaces them, and prepare again. Otherwise key every type "
-    "keyed on the source, a page record keyed on its URL included, on a value its records state as well, or make "
-    "the description leave such records out, then rerun with --shared-sources-keyed, which the run remembers for "
-    "the collisions prepare lists then and the keys write reads then: a page that joins a collision later, other "
-    "keys or a schema that cannot be read hold these chunks again"
+    "these chunks come from pages whose Source: lines xmemory may read as one (prepare's shared_sources_file lists "
+    "every such collision). If two are one page, leave all but one out with --exclude =URL, its exact URL, repeating "
+    "the run's earlier excludes with it since a new --exclude replaces them, and prepare again. Otherwise key every "
+    "type keyed on the source, a page record keyed on its URL included, on a value its records state as well, or "
+    "make the description leave such records out, then pass --shared-sources-keyed on the write that sends them. "
+    "Nothing is remembered: it releases every such chunk that write sends, for that write alone, so check each "
+    "collision the file lists before passing it, on a later write too"
 )
 # Pause before asking again for a finished write's report, times the attempt.
 REPORT_RETRY_SECONDS = 5
@@ -181,8 +181,10 @@ class Run:
         self.chunk_dir = self.root / "chunks"
         self.manifest = self.root / "manifest.jsonl"
         self.state = self.root / "state.jsonl"
-        # Each instance a `write` named, and each it told its keys allow for repeated heading paths (`WriteLog`).
+        # Each instance a `write` named (`WriteLog`).
         self.instance_log = self.root / "instances.jsonl"
+        # Every collision of sources `prepare` found, each with every page: its report shows the first 20.
+        self.shared_sources = self.root / "shared_sources.json"
         self.pilot_dir = self.root / "pilot"
         self.answers = self.root / "answers.jsonl"
 
@@ -1881,13 +1883,13 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
                 "hash": content_hash(text),
                 "file": f"chunks/{chunk_id}.md",
                 "oversize": len(text) > max_chars + 500,
-                # Holds a heading path its page repeats, as the chunker found it: `write` holds it until the
-                # instance's keys are said to allow for that.
+                # Holds a heading path its page repeats, as the chunker found it: `write` holds it unless that write
+                # is told the instance's keys allow for that.
                 "repeated": repeated_path,
             })
     # Two pages whose `Source:` lines xmemory reads as one give a key on `[source_url, section]` the same value for two
-    # sections of one path: every chunk of such pages is held until the run is told that collision is keyed apart
-    # (--shared-sources-keyed), each by its collision, the pages' URLs, so a page joining it later is held again. The
+    # sections of one path: every chunk of such pages is held unless its write is told such pages are keyed apart
+    # (--shared-sources-keyed), and `shared_sources_file` lists every collision, so all can be checked. The
     # sources compared are the pages in scope, one that failed to load included, and every source a write of this run
     # may have stored records under, though its page has left the scope since.
     listed = list(dict.fromkeys([*(row["url"] for row in manifest), *(page["url"] for page in scoped)]))
@@ -1899,7 +1901,8 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
     shared = {key: list(pages.values()) for key, pages in by_source.items() if len(pages) > 1}
     for row in manifest:
         if source_key(row["url"]) in shared:
-            row.update(shared_source=True, source_group=short_hash("\n".join(sorted(shared[source_key(row["url"])]))))
+            row["shared_source"] = True
+    run.shared_sources.write_text(json.dumps(list(shared.values()), ensure_ascii=False, indent=1) + "\n")
     for stale in run.chunk_dir.glob("*.md"):
         if stale.stem not in used_ids:
             stale.unlink()
@@ -1928,9 +1931,11 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
         "pages_repeating_a_heading_path": len(repeated_pages),
         "repeated_heading_paths": repeated_pages[:20],
         # Pages here whose `Source:` lines xmemory may read as another listed source's (`source_key`): held until
-        # --shared-sources-keyed (SKILL.md, Keys); the groups name every such source, earlier ones included.
+        # --shared-sources-keyed (SKILL.md, Keys); the groups name every such source, earlier ones included, and the
+        # file lists every group with every page.
         "pages_sharing_a_source": len({row["page"] for row in manifest if row.get("shared_source")}),
         "shared_sources": [urls[:10] for urls in shared.values()][:20],
+        "shared_sources_file": str(run.shared_sources),
         "max_chars": max_chars,
         "manifest": str(run.manifest),
     })
@@ -2207,7 +2212,7 @@ class Writer:
         self.stop = threading.Event()
         self.stop_reason = ""
         self.lock = threading.Lock()
-        self.pk_cache: dict[str, dict[str, list[str]] | None] = {}
+        self.pk_cache: dict[str, dict[str, list[str]]] = {}
 
     def log(
         self, task: Task, status: str, write_id: str | None = None, error: str = "",
@@ -2448,25 +2453,21 @@ class Writer:
 
     # -- pilot ---------------------------------------------------------------------------
 
-    def key_definitions(self, instance: str) -> dict[str, list[str]] | None:
-        """Each object's primary key in the instance's schema, or None when the schema cannot be read."""
+    def primary_keys(self, instance: str) -> dict[str, list[str]]:
         with self.lock:
             if instance in self.pk_cache:
                 return self.pk_cache[instance]
+        keys: dict[str, list[str]] = {}
         result = self.cli.run(["schema", "get", instance], timeout=60)
         schema: Any = result.doc if isinstance(result.doc, dict) else {}
         schema = schema.get("data_schema", schema)
         objects = schema.get("objects") if isinstance(schema, dict) else None
-        keys = None if not isinstance(objects, dict) else {
-            name: [str(k) for k in obj["primary_key"]]
-            for name, obj in objects.items() if isinstance(obj, dict) and isinstance(obj.get("primary_key"), list)
-        }
+        for name, obj in (objects.items() if isinstance(objects, dict) else []):
+            if isinstance(obj, dict) and isinstance(obj.get("primary_key"), list):
+                keys[name] = [str(k) for k in obj["primary_key"]]
         with self.lock:
             self.pk_cache[instance] = keys
         return keys
-
-    def primary_keys(self, instance: str) -> dict[str, list[str]]:
-        return self.key_definitions(instance) or {}
 
     def tokens_used(self, trace_id: str) -> tuple[float | None, str]:
         """The xmemory tokens one write used, from its trace: (tokens, error).
@@ -2693,19 +2694,10 @@ def summarise_changes(changes: Any, primary_keys: dict[str, list[str]]) -> dict[
 
 # The outcomes after which a write may be stored, or is: the newest attempt with one of them is what the instance holds.
 MAY_HOLD = ("completed", "queued", "pending", "sending", "unknown")
-# The rows of the instance log (`Run.instance_log`): a `write` that named the instance, a `write
-# --repeated-paths-keyed` that told the run the instance's keys allow for repeated heading paths, and a `write
-# --shared-sources-keyed` that told it they keep apart the pages of each shared source then listed (`groups`). Each
-# carries the instance's key definitions as that write read them (`keys`, null when the schema could not be read), if it
-# read them.
+# The rows of the instance log (`Run.instance_log`): each `write` logs every instance it names, so `status` lists it.
+# Nothing else is read from it: an acknowledgement holds for its own write alone, and rows an earlier version logged
+# for one name only their instance.
 NAMED = "named"
-REPEATS_KEYED = "repeated_paths_keyed"
-SHARED_KEYED = "shared_sources_keyed"
-
-
-def keys_text(keys: dict[str, list[str]] | None) -> str | None:
-    """Key definitions in one spelling, objects and each key's fields in order, so equal definitions compare equal."""
-    return None if keys is None else json.dumps({name: sorted(fields) for name, fields in keys.items()}, sort_keys=True)
 
 
 @dataclass(eq=False)
@@ -2732,8 +2724,7 @@ class ChunkState:
 
 class WriteLog:
     """The run's logs read back, for `write`, `status` and `--mark-stored` alike: each instance's attempts at each
-    chunk, in the order they were sent (`Run.state`), the instances a `write` named and those whose keys allow for
-    repeated heading paths (`Run.instance_log`): told so under key definitions that are still the newest a write read.
+    chunk, in the order they were sent (`Run.state`), and the instances a `write` named (`Run.instance_log`).
 
     A row belongs to the attempt that sent its write: one with a write id to the attempt with that id, or to the newest
     attempt of its text still being sent; one without to the newest attempt of its text. Anything else starts one.
@@ -2742,30 +2733,9 @@ class WriteLog:
     def __init__(self, run: Run) -> None:
         self.attempts: dict[tuple[str, str], list[Attempt]] = {}
         self.instances: list[str] = []
-        # The newest key definitions a write read for each instance, and those each was told allow for repeats under:
-        # told under definitions changed since, or unread, the run counts that for nothing.
-        keys: dict[str, str | None] = {}
-        told: dict[str, set[str | None]] = {}
-        shared: list[tuple[str, str | None, list[str]]] = []
         # An instance id is read in one spelling, so rows a run logged under another are the same instance's.
         for row in read_jsonl(run.instance_log):
-            instance = row["instance"].lower()
-            self.name(instance)
-            if "keys" in row:
-                keys[instance] = keys_text(row["keys"])
-            if row["status"] == REPEATS_KEYED:
-                told.setdefault(instance, set()).add(keys_text(row.get("keys")))
-            if row["status"] == SHARED_KEYED:
-                shared.append((instance, keys_text(row.get("keys")), list(row.get("groups") or [])))
-        self.repeats_keyed = {
-            instance for instance, under in told.items()
-            if keys.get(instance) is not None and keys.get(instance) in under
-        }
-        # The shared sources each instance was told its keys keep apart, by collision, under the keys it reads now.
-        self.shared_keyed: dict[str, set[str]] = {}
-        for instance, under, groups in shared:
-            if under is not None and keys.get(instance) == under:
-                self.shared_keyed.setdefault(instance, set()).update(groups)
+            self.name(row["instance"].lower())
         for row in read_jsonl(run.state):
             self.add({**row, "instance": row["instance"].lower()})
 
@@ -2829,8 +2799,9 @@ def next_step(
     `follow` its write in flight by its id, even under --force, since a second copy beside it would land with its id
     lost; `skip` it, already written; hold it, `hold_refused` until --resend-refused or --force, `hold_unknown` until a
     check (--mark-stored, --resend-unknown or --force), `hold_repeated` while its page repeats a heading path and the
-    instance's keys are not said to allow for that, `hold_shared` while its page shares its source with another and the
-    instance's keys are not said to keep that collision apart (`shared_held`); or `send` it.
+    write is not told the keys allow for that (`repeats_keyed`, --repeated-paths-keyed), `hold_shared` while its page
+    shares its source with another and the write is not told the keys keep such pages apart (`shared_held`,
+    --shared-sources-keyed); or `send` it.
     """
     if state.name == "pending":
         return "follow"
@@ -2845,12 +2816,6 @@ def next_step(
     if shared_held:
         return "hold_shared"
     return "send"
-
-
-def shared_held(chunk: dict[str, Any], instance: str, log: WriteLog) -> bool:
-    """Whether a chunk of a page that shares its source with another is held for `instance`: until the run is told,
-    under the keys it reads now, that they keep this collision, these very pages, apart."""
-    return bool(chunk.get("shared_source")) and chunk.get("source_group") not in log.shared_keyed.get(instance, set())
 
 
 def append_log(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -2962,27 +2927,8 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
     manifest = run.load_manifest()
     chunks = select_chunks(manifest, args)
     writer = Writer(run, cli, args)
-    # Each instance this write names is logged, so `status` lists it even when nothing is sent to it; so is each told
-    # here that its keys allow for repeated heading paths, since each instance has a schema of its own. Being told so
-    # holds only for the keys it was told under: they are read and logged for each instance told so, now or before,
-    # so keys changed since, or that cannot be read, release no chunk.
-    acks = (REPEATS_KEYED, SHARED_KEYED)
-    told = {row["instance"].lower() for row in read_jsonl(run.instance_log) if row["status"] in acks}
-    keys = {
-        i: writer.key_definitions(i)
-        for i in instances
-        if args.repeated_paths_keyed or args.shared_sources_keyed or i in told
-    }
-    named = [{"at": now_iso(), "instance": i, "status": NAMED, **({"keys": keys[i]} if i in keys else {})}
-             for i in instances]
-    if args.repeated_paths_keyed:
-        named += [{"at": now_iso(), "instance": i, "status": REPEATS_KEYED, "keys": keys[i]} for i in instances]
-    if args.shared_sources_keyed:
-        # The collisions the operator reviewed: those the manifest lists now. A page joining one later changes it.
-        groups = sorted({str(row["source_group"]) for row in manifest if row.get("source_group")})
-        named += [{"at": now_iso(), "instance": i, "status": SHARED_KEYED, "keys": keys[i], "groups": groups}
-                  for i in instances]
-    append_log(run.instance_log, named)
+    # Each instance this write names is logged, so `status` lists it even when nothing is sent to it.
+    append_log(run.instance_log, [{"at": now_iso(), "instance": i, "status": NAMED} for i in instances])
     log = WriteLog(run)
     tasks: list[Task] = []
     buckets = ("completed", "already_written", "failed", "refused", "pending", "unknown", "not_attempted",
@@ -2990,10 +2936,12 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
     counts = {i: dict.fromkeys(buckets, 0) for i in instances}
     held: list[dict[str, Any]] = []  # unknown from earlier runs: listed, so each can be checked
     held_refused: list[dict[str, Any]] = []  # refused in an earlier run: never sent again as it is
-    # A chunk with a heading path its page repeats is sent to an instance only once the run is told that instance keys
-    # every section-keyed type on a value its records state as well (--repeated-paths-keyed): a refresh that brings a
-    # repeat to a corpus whose keys were settled without one stops here rather than merging two sections' records. A
-    # chunk of a page sharing its source with another waits likewise for --shared-sources-keyed, for that collision.
+    # A chunk with a heading path its page repeats is sent only by a write told that every instance it names keys
+    # every section-keyed type on a value its records state as well (--repeated-paths-keyed), and a chunk of a page
+    # sharing its source with another only by one told they keep such pages apart (--shared-sources-keyed). Nothing is
+    # remembered, so a refresh that brings a repeat, or a description or keys changed since, stops here rather than
+    # merging two sections' records, until its own write is told so.
+    repeats_keyed, shared_keyed = args.repeated_paths_keyed, args.shared_sources_keyed
     held_repeated: list[dict[str, Any]] = []
     held_shared: list[dict[str, Any]] = []
     for chunk in chunks:
@@ -3001,9 +2949,9 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
             state = log.state(instance, chunk["id"], chunk["hash"])
             row = state.attempt.row if state.attempt is not None else {}
             step = next_step(
-                state, bool(chunk.get("repeated")), instance in log.repeats_keyed, force=args.force,
+                state, bool(chunk.get("repeated")), repeats_keyed, force=args.force,
                 resend_refused=args.resend_refused, resend_unknown=args.resend_unknown,
-                shared_held=shared_held(chunk, instance, log),
+                shared_held=bool(chunk.get("shared_source")) and not shared_keyed,
             )
             if step == "skip":
                 counts[instance]["already_written"] += 1
@@ -3021,8 +2969,8 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
             else:
                 resume = state.attempt.write_id if step == "follow" and state.attempt is not None else None
                 fresh_held = (
-                    "held_repeated_path" if chunk.get("repeated") and instance not in log.repeats_keyed
-                    else "held_shared_source" if shared_held(chunk, instance, log)
+                    "held_repeated_path" if chunk.get("repeated") and not repeats_keyed
+                    else "held_shared_source" if chunk.get("shared_source") and not shared_keyed
                     else ""
                 )
                 tasks.append(Task(chunk, instance, resume, fresh_held=fresh_held))
@@ -3262,8 +3210,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         for chunk in manifest:
             state = log.state(instance, chunk["id"], chunk["hash"])
             step = next_step(
-                state, bool(chunk.get("repeated")), instance in log.repeats_keyed,
-                shared_held=shared_held(chunk, instance, log),
+                state, bool(chunk.get("repeated")), False, shared_held=bool(chunk.get("shared_source")),
             )
             states[counted.get(step, state.name)] += 1
         report[instance] = states
@@ -3453,15 +3400,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--repeated-paths-keyed", action="store_true",
-        help="Send chunks with a heading path their page repeats: every type keyed on its section is keyed on a "
-             "value its records state as well, in each --instance named. Remembered for those instances, for the "
-             "keys write reads now: while a later write reads other keys or none, those chunks are held again",
+        help="Send, on this write, chunks with a heading path their page repeats: every type keyed on its section "
+             "is keyed on a value its records state as well, in each --instance named. Nothing is remembered: a "
+             "later write without it holds those chunks again",
     )
     p.add_argument(
         "--shared-sources-keyed", action="store_true",
-        help="Send chunks of pages whose sources xmemory may read as one (prepare's shared_sources): every type keyed "
-             "on the source keeps them apart, in each --instance named. Remembered for the collisions listed now and "
-             "the keys write reads now: a page joining a collision later, or other keys, hold them again",
+        help="Send, on this write, chunks of pages whose sources xmemory may read as one (prepare's "
+             "shared_sources_file lists them all): every type keyed on the source keeps them apart, in each "
+             "--instance named. Nothing is remembered: a later write without it holds those chunks again",
     )
     p.add_argument(
         "--mark-stored", action="store_true",
