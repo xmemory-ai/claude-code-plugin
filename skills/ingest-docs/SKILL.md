@@ -215,7 +215,8 @@ cannot be passed to the CLI: shorten that section in the source before writing. 
 `pages_repeating_a_heading_path` too, with a few of its `repeated_heading_paths`: the pages that use
 one heading path for more than one section, which the keys below must allow for, and
 `pages_sharing_a_source` with its `shared_sources`: pages whose `Source:` lines xmemory may read
-as one ([Keys](#keys-settle-them-in-the-pilot)). Leave `--max-chars` alone unless the pilot gives
+as one ([Keys](#keys-settle-them-in-the-pilot)); the report shows 20 of them, and the file
+`shared_sources_file` lists every one with every page. Leave `--max-chars` alone unless the pilot gives
 a reason.
 
 ## 4. Question analysis
@@ -290,7 +291,8 @@ A primary key is a **unique constraint**: two mentions with the same key values 
     repeating the run's earlier excludes with it, since a new `--exclude` replaces them; if they
     are different pages, key every type keyed on the source, a page record keyed on its URL
     included, on a value its records state as well, or leave such records out, then pass
-    `--shared-sources-keyed`);
+    `--shared-sources-keyed` on the write that sends them, once every collision in
+    `shared_sources_file` is checked);
   - `section`: the section the thing sits in, as the chunk names it: the nearest `Section path:`
     line above it in the chunk's text, without that label (the chunk writes one above every
     heading, a thing the heading itself names included, above the text before the page's first
@@ -326,11 +328,10 @@ A primary key is a **unique constraint**: two mentions with the same key values 
   stored, and `write` holds it. Change the description so extraction leaves such a record out,
   then `--resend-refused`: that section's thing is left out, rather than stored under another
   section's key, and the chunk's other records are stored. `write` holds every chunk with a
-  repeated path until it is told the keys allow for it: pass `--repeated-paths-keyed` once the
-  keys are settled so (the run remembers it for each `--instance` that write names, since each
-  instance has a schema of its own, for the keys `write` read then: while a later `write` reads
-  other keys, or cannot read the schema, it holds those chunks again; pass it again once the new
-  keys allow for repeated paths too).
+  repeated path unless that `write` is told the keys allow for it: pass `--repeated-paths-keyed`
+  once the keys are settled so. Nothing is remembered: it releases those chunks for that write's
+  `--instance`s alone, and a later `write` without it holds them again, so pass it on a later
+  `write` only while the keys still allow for repeated paths.
 - **Settle keys in the pilot.** A key can never be removed later, and changing one needs the
   stored records to be distinct under the new key — `xmemcli schema dry-run` says whether they
   are. A documentation corpus mentions the same things in many sections, so the pilot is the
@@ -565,23 +566,21 @@ the Console shows what the run used.
     gives that field a value, or leaves it out to keep the stored one, then `--resend-refused`, so
     the record's other values are stored with it.
 - **`held_repeated_path`** — a chunk holds a heading path its page uses for more than one section,
-  and the run has not been told that instance's keys allow for that: it was not sent. The report lists up to
+  and the write was not told the keys allow for that: it was not sent. The report lists up to
   20 under `held_repeated_path`, with `held_repeated_path_count` and what to do in
   `held_repeated_path_next`. Key every type keyed on its section on a value its records state as
   well ([Keys](#keys-settle-them-in-the-pilot); check the change with `xmemcli schema dry-run`),
-  then write again with `--repeated-paths-keyed`, which the run remembers for the instances that
-  write names, for the keys it read then: while a later `write` reads other keys, or cannot read
-  the schema, the chunks are held again. `status` counts them, by the keys the newest `write`
-  read.
+  then write again with `--repeated-paths-keyed`. Nothing is remembered: it releases them for
+  that write alone, and a later `write` without it holds them again. `status` counts them.
 - **`held_shared_source`** — a chunk comes from a page whose `Source:` line xmemory may read as
-  another page's (`shared_sources` in `prepare`), and the run has not been told that instance's
-  keys keep that collision apart: it was not sent (`held_shared_source_count`,
+  another page's (`shared_sources` in `prepare`), and the write was not told the keys keep such
+  pages apart: it was not sent (`held_shared_source_count`,
   `held_shared_source_next`). One page twice → `--exclude =URL`, with the run's earlier excludes,
   which it replaces; different pages → key every source-keyed type on a value its records state as
-  well, or leave such records out, then write again with `--shared-sources-keyed`. That holds for
-  the collisions `prepare` lists then and the keys `write` reads then: a page joining a collision
-  later, other keys or an unreadable schema hold the chunks again. `--repeated-paths-keyed` does
-  not release them. `status` counts them.
+  well, or leave such records out, then write again with `--shared-sources-keyed`, once every
+  collision `prepare` lists in `shared_sources_file` is checked: it releases every such chunk that
+  write sends, for that write alone, and a later `write` without it holds them again.
+  `--repeated-paths-keyed` does not release them. `status` counts them.
 - **`pending`** — still processing when the wait ran out; the same command checks them again
   without resending.
 - **`unknown`** — the script could not confirm the outcome (for example, the connection dropped
@@ -659,9 +658,11 @@ Summarise: instances (name and id), chunks written, how many questions answered,
 proposed fixes. Offer to connect the instances for later sessions — the plugin's `connect` skill
 records the binding, and `xmemcli instance setup <id>` prints the MCP entry. The run directory
 stays: when the docs change, run `discover` on the same sources (the saved scope applies),
-`prepare --refresh`, and `write --all`; only chunks whose text changed are written again. If the
-refresh brings a heading path a page repeats and the keys were settled without one, `write` holds
-those chunks under `held_repeated_path`: key the section-keyed types on a value their records
-state as well (Keys, above; check the change with `xmemcli schema dry-run`), then write again with
-`--repeated-paths-keyed`. Records from sections that were removed, and the earlier values of
-changed ones that the new text does not overwrite, stay in the instance.
+`prepare --refresh`, and `write --all`; only chunks whose text changed are written again. A
+changed chunk with a heading path its page repeats, or from a page sharing its source, is held as
+on the first run: if the keys were settled without such a value, key the section- or
+source-keyed types on a value their records state as well (Keys, above; check the change with
+`xmemcli schema dry-run`), then write again with `--repeated-paths-keyed` or
+`--shared-sources-keyed`, as on every `write` that sends such chunks. Records from sections that
+were removed, and the earlier values of changed ones that the new text does not overwrite, stay
+in the instance.
