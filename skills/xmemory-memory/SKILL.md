@@ -49,8 +49,9 @@ Each record a write names is identified by its key fields (each object's `primar
 `get_instance_schema`; check it before writing a record of a type you have not written yet). State
 all of them, and for a new record every required field that has no
 default; a write may not clear a required field. A write that breaks this is refused whole and
-nothing of it is stored (a drop-mode scoped write leaves out a record its scope does not name, and
-stores the rest): `write` answers with status `rejected`, an `error` that gives a line with
+nothing of it is stored (a drop-mode scoped write leaves out a record its scope does not name; the
+rest of the write must still meet these rules, or all of it is refused):
+`write` answers with status `rejected`, an `error` that gives a line with
 its fix for each of up to 20 incomplete records, and under `rejection` up to 100 such records with a
 count of any more; for `write_async`,
 `write_status` reports it `failed` with that error. Ask the user for what is missing, or leave that

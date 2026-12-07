@@ -576,21 +576,27 @@ the Console shows what the run used.
   another page's (`shared_sources` in `prepare`), and the write was not told the keys keep such
   pages apart: it was not sent (`held_shared_source_count`,
   `held_shared_source_next`). One page twice → `--exclude =URL`, with the run's earlier excludes,
-  which it replaces; different pages → key every source-keyed type on a value its records state as
+  which it replaces; that alone ends the hold when the run never wrote the page left out. When it
+  did, its stored records are that same page's, under a source xmemory reads as the kept one's, so
+  pass `--shared-sources-keyed` on the write that sends the kept page;
+  different pages → key every source-keyed type on a value its records state as
   well, or leave such records out, then write again with `--shared-sources-keyed`, once every
   collision `prepare` lists in `shared_sources_file` is checked: it releases every such chunk that
   write sends, for that write alone, and a later `write` without it holds them again.
   `--repeated-paths-keyed` does not release them. `status` counts them.
 - **`pending`** — still processing when the wait ran out; the same command checks them again
-  without resending.
+  without resending. A write of an earlier text of a chunk (a refresh changed it) is followed the
+  same way before the new text is sent, so two writes of one chunk never run at once.
 - **`unknown`** — the script could not confirm the outcome (for example, the connection dropped
   before the answer arrived), or the write is too old for its status to be looked up. It may
   already be stored, so it is not sent again on its own. (`failed` means it was certainly not
-  stored.)
+  stored.) A chunk whose earlier text's write is unknown is held the same way, and its new text
+  is not sent beside it: settling it below settles that earlier write.
   The report lists each under `unknown` with its chunk and reason, including those held back
   from earlier runs. [Check whether each landed](#checking-what-is-stored), and settle it:
   - **found** → `write --chunks <ids> --instance <id> --mark-stored`, naming the one instance
-    the check covered; it sends nothing and stops the chunk coming up again;
+    the check covered; it sends nothing and stops the chunk coming up again (an earlier text's
+    write is recorded as stored, and the next `write` sends the new text);
   - **clearly not found** in a full listing → check once more after the `--status-timeout` wait
     has passed (a write that left late can still land), then send it with
     `write --chunks <ids> --resend-unknown`;

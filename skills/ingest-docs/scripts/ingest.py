@@ -93,7 +93,9 @@ REPEATED_PATH_NEXT = (
 SHARED_SOURCE_NEXT = (
     "these chunks come from pages whose Source: lines xmemory may read as one (prepare's shared_sources_file lists "
     "every such collision). If two are one page, leave all but one out with --exclude =URL, its exact URL, repeating "
-    "the run's earlier excludes with it since a new --exclude replaces them, and prepare again. Otherwise key every "
+    "the run's earlier excludes with it since a new --exclude replaces them, and prepare again; that alone ends the "
+    "hold when the run never wrote the page left out, and when it did, its records are the same page's, so pass "
+    "--shared-sources-keyed on the write that sends the kept page. Otherwise key every "
     "type keyed on the source, a page record keyed on its URL included, on a value its records state as well, or "
     "make the description leave such records out, then pass --shared-sources-keyed on the write that sends them. "
     "Nothing is remembered: it releases every such chunk that write sends, for that write alone, so check each "
@@ -1560,6 +1562,52 @@ def quotes_a_path(block: Block) -> bool:
 LINE_BREAK = re.compile(r"<br\s*/?>", re.I)
 
 
+def code_spans(text: str) -> list[tuple[int, int]]:
+    """The inline code spans of a paragraph's text, as CommonMark opens and closes them: a run of backticks up to the
+    next run of the same length, across the paragraph's line breaks too. What one holds is code, an HTML line break and
+    a line's end included."""
+    runs = [(m.start(), m.end()) for m in re.finditer(r"`+", text)]
+    spans: list[tuple[int, int]] = []
+    k = 0
+    while k < len(runs):
+        start, end = runs[k]
+        close = next((j for j in range(k + 1, len(runs)) if runs[j][1] - runs[j][0] == end - start), None)
+        if close is None:
+            k += 1
+            continue
+        spans.append((start, runs[close][1]))
+        k = close + 1
+    return spans
+
+
+def line_code_spans(lines: list[str], apart: set[int], opening: set[int]) -> dict[int, list[tuple[int, int]]]:
+    """Each line's stretches of inline code, by column, a span that runs on past the line's end covering its end
+    (column ``len(line)``). Backtick runs are paired within a paragraph, as CommonMark pairs them: the lines between two
+    of ``apart`` (blank lines and code, which no span crosses), each line of ``opening`` (one opening a list item)
+    starting a new one."""
+    paragraphs: list[list[int]] = []
+    for n, line in enumerate(lines):
+        if n in apart or not re.sub(r"[\s>]", "", line):
+            paragraphs.append([])
+        elif n in opening or not paragraphs:
+            paragraphs.append([n])
+        else:
+            paragraphs[-1].append(n)
+    spans: dict[int, list[tuple[int, int]]] = {}
+    for paragraph in paragraphs:
+        starts, at = [], 0
+        for n in paragraph:
+            starts.append(at)
+            at += len(lines[n]) + 1
+        for begin, end in code_spans("\n".join(lines[n] for n in paragraph)):
+            for n, start in zip(paragraph, starts):
+                # The line's own columns, its end included, that the span covers.
+                first, last = max(begin, start), min(end, start + len(lines[n]) + 1)
+                if first < last:
+                    spans.setdefault(n, []).append((first - start, last - start))
+    return spans
+
+
 def cut_at_quoted_lines(block: Block) -> list[Block]:
     """A paragraph, list, quote or table cut right after each of its lines, or each HTML line break, that ends what
     reads like a path line (`quoted_paths`, a label written over two lines included) when more of its text follows, so
@@ -1583,10 +1631,22 @@ def cut_at_quoted_lines(block: Block) -> list[Block]:
     # text follows on the line, but for a table's row, which is cut only whole; each such break is a cut below, so no
     # piece holds two segments of one line.
     segments: list[tuple[int, str]] = []
+    # Inline code, a span across a line break included: a line break or a line's end inside it is code, never a cut.
+    in_line_code = line_code_spans(lines, in_code, {s for s, *_ in block.items})
     for n, line in enumerate(lines):
         rest = line
+        spans = in_line_code.get(n, [])
+
+        def in_span(m: re.Match[str], rest: str = rest, line: str = line) -> bool:
+            at = len(line) - len(rest) + m.start()
+            return any(start <= at < end for start, end in spans)
+
         while n not in in_code and block.kind != "table" and (brk := next(
-            (m for m in LINE_BREAK.finditer(rest) if has_text(rest[m.end():]) and quoted_paths(rest[: m.start()])), None
+            (
+                m for m in LINE_BREAK.finditer(rest)
+                if not in_span(m, rest) and has_text(rest[m.end():]) and quoted_paths(rest[: m.start()])
+            ),
+            None,
         )):
             segments.append((n, rest[: brk.end()]))
             rest = rest[brk.end():]
@@ -1598,6 +1658,9 @@ def cut_at_quoted_lines(block: Block) -> list[Block]:
     cuts: list[int] = []
     for k, (n, text) in enumerate(segments[: max(last, 0)]):
         prior = segments[k - 1][1] if k else ""
+        if segments[k + 1][0] != n and any(start <= len(lines[n]) < end for start, end in in_line_code.get(n, [])):
+            # The line ends inside inline code: no cut.
+            continue
         if n in in_code:
             ends_a_label = n in code_quoting
         else:
@@ -1893,7 +1956,13 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
     # sources compared are the pages in scope, one that failed to load included, and every source a write of this run
     # may have stored records under, though its page has left the scope since.
     listed = list(dict.fromkeys([*(row["url"] for row in manifest), *(page["url"] for page in scoped)]))
-    written = {row["url"] for row in read_jsonl(run.state) if row.get("url") and row["status"] in MAY_HOLD}
+    # Each attempt by its newest outcome: one refused, or failed before anything was stored, stored nothing.
+    written = {
+        attempt.url
+        for attempts in WriteLog(run).attempts.values()
+        for attempt in attempts
+        if attempt.url and attempt.status in MAY_HOLD
+    }
     sources = [*listed, *sorted(written - set(listed))]
     by_source: dict[str, dict[str, str]] = {}
     for url in sources:
@@ -2187,6 +2256,9 @@ class Task:
     # A write followed by its id whose chunk is held, the hold's report bucket (held_repeated_path or
     # held_shared_source): no fresh copy of it is sent.
     fresh_held: str = ""
+    # The followed write is of an earlier text of the chunk: `chunk` carries that text's hash, so its outcome is logged
+    # under the text it sent, never the current one.
+    follows_earlier: bool = False
 
 
 @dataclass
@@ -2387,8 +2459,14 @@ class Writer:
                     # A write's status can be looked up for a limited time, so one sent long ago
                     # whose status is gone has most likely landed. Sending it again would be a
                     # second copy; --force sends it anyway.
-                    error = ("this write is too old to look up; it most likely landed "
-                             "(check whether it is stored, then --mark-stored or --resend-unknown)")
+                    error = (
+                        "this write of an earlier text of the chunk is too old to look up; it most likely landed "
+                        "(check whether it is stored: if it is, --mark-stored records it and the next write sends "
+                        "the new text; if not, --resend-unknown sends the new text)"
+                        if task.follows_earlier
+                        else "this write is too old to look up; it most likely landed "
+                        "(check whether it is stored, then --mark-stored or --resend-unknown)"
+                    )
                     self.log(task, "unknown", write_id, error)
                     return Outcome(task, "unknown", write_id, error, held_fresh=held if self.force else "")
             else:
@@ -2707,6 +2785,8 @@ class Attempt:
     hash: str
     row: dict[str, Any]
     write_id: str | None = None
+    # The page's source, as the row that sent it named it: kept whatever later rows carry.
+    url: str = ""
 
     @property
     def status(self) -> str:
@@ -2749,10 +2829,11 @@ class WriteLog:
         # A failure before anything was sent (`preflight`) is an attempt of its own, so it ends none that was sent.
         attempt = None if row["status"] == "sending" or row.get("preflight") else self._attempt_of(attempts, row)
         if attempt is None:
-            attempts.append(Attempt(row["hash"], row, row.get("write_id")))
+            attempts.append(Attempt(row["hash"], row, row.get("write_id"), str(row.get("url") or "")))
             return
         attempt.row = row
         attempt.write_id = row.get("write_id") or attempt.write_id
+        attempt.url = attempt.url or str(row.get("url") or "")
 
     @staticmethod
     def _attempt_of(attempts: list[Attempt], row: dict[str, Any]) -> Attempt | None:
@@ -2770,7 +2851,8 @@ class WriteLog:
         """Where `instance` stands with the text `text_hash` of `chunk`, the newest attempt deciding.
 
         The newest attempt that may have been stored is what the instance holds: this text (`completed`, `pending` while
-        in flight, `unknown` when it may have landed), or another, so this text is due. A write that certainly did not
+        in flight, `unknown` when it may have landed), or another, so this text is due, once a write of another text
+        still in flight by its id has been followed (`pending`). A write that certainly did not
         land, failed, refused or never sent, leaves the instance holding what it held. A failed attempt says nothing of
         the text either, so a refusal of it before still stands: the text is `refused` until it is sent again.
         """
@@ -2782,6 +2864,16 @@ class WriteLog:
                 later = mine[mine.index(held) + 1 :]
                 return ChunkState("completed", held, refused_since=any(a.status == "refused" for a in later))
             return ChunkState("pending" if held.status in ("queued", "pending") and held.write_id else "unknown", held)
+        # A write of an earlier text of the chunk still in flight by its id, as after a refresh, or after a release that
+        # writes every chunk differently, while it was queued: it is followed before this text is sent, so two writes of
+        # one chunk never run at once.
+        if held is not None and held.status in ("queued", "pending") and held.write_id:
+            return ChunkState("pending", held)
+        # One that may still land and cannot be followed, sent with no id back (a run stopped after sending it) or
+        # unknown since: the chunk waits on a check as one of its own text would (`unknown`), so no second write goes
+        # out beside it; --mark-stored then records that attempt, of its own text, as stored.
+        if held is not None and held.status != "completed":
+            return ChunkState("unknown", held)
         news = [a for a in mine if a.status != "failed"]
         if news and news[-1].status == "refused":
             return ChunkState("refused", news[-1])
@@ -2880,10 +2972,11 @@ def cmd_write(args: argparse.Namespace) -> int:
 
 
 def mark_stored(run: Run, instances: list[str], args: argparse.Namespace) -> int:
-    """Record `unknown` chunks as written, after a check found what they say in the instance.
+    """Record the write that left each `unknown` chunk unknown as stored, after a check found what it says in the
+    instance: a write of the chunk's current text, or of an earlier one, whose new text the next write then sends.
 
-    Only chunks whose current version is `unknown` are touched, and nothing is sent: this closes
-    the question so a later `--resend-unknown` does not store them a second time.
+    Only `unknown` chunks are touched, and nothing is sent: this closes the question so a later `--resend-unknown`
+    does not store them a second time.
     """
     log = WriteLog(run)
     marked, left = [], []
@@ -2892,8 +2985,12 @@ def mark_stored(run: Run, instances: list[str], args: argparse.Namespace) -> int
         for instance in instances:
             state = log.state(instance, chunk["id"], chunk["hash"])
             entry = {"chunk": chunk["id"], "instance": instance}
-            if state.name == "unknown":
-                rows.append({"at": now_iso(), **entry, "hash": chunk["hash"], "status": "completed",
+            if state.name == "unknown" and state.attempt is not None:
+                # The attempt that may have landed is what is marked, of the current text or an earlier one, with its
+                # page's source, so `prepare` knows records may be stored under it.
+                attempt = state.attempt
+                rows.append({"at": now_iso(), **entry, "hash": attempt.hash, "url": attempt.url or chunk.get("url", ""),
+                             "status": "completed",
                              "note": "marked stored after a check"})
                 marked.append(entry)
             else:
@@ -2973,7 +3070,10 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
                     else "held_shared_source" if chunk.get("shared_source") and not shared_keyed
                     else ""
                 )
-                tasks.append(Task(chunk, instance, resume, fresh_held=fresh_held))
+                attempt = state.attempt
+                earlier = resume is not None and attempt is not None and attempt.hash != chunk["hash"]
+                sent = dict(chunk, hash=attempt.hash, url=attempt.url or chunk.get("url", "")) if earlier else chunk
+                tasks.append(Task(sent, instance, resume, fresh_held=fresh_held, follows_earlier=earlier))
     total = len(tasks)
     progress(f"[write] {total} writes to send ({'pilot' if args.sync else 'bulk'}, {args.concurrency} at a time)")
     started = time.monotonic()
