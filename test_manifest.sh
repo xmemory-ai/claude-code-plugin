@@ -89,7 +89,7 @@ else
     no "manifests agree on one version" "claude=$claude_v codex=$codex_v marketplace=$market_v"
 fi
 
-# --- the verification guide checks every key shape the skill allows -------------------
+# --- the verification guide checks the two section-key clauses ------------------------
 # A type keyed on its page and section needs a value its records state as well both where one section introduces
 # several things and where two sections share one full heading path: the guide asks the verifier to check each.
 
