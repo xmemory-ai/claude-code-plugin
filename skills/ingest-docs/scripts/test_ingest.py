@@ -959,6 +959,21 @@ class ChunkingTests(unittest.TestCase):
                 markdown = f"# Guide\n\n## Limits\n\n{block}\n\n## Examples\n\nx\n"
                 _, chunks = ingest.chunk_page(markdown, "", 6000)
                 self.assertTrue(any(span in c.body for c in chunks), [c.body for c in chunks])
+        # Backtick runs are never paired across a blank line in a list item, the start of the next item, or a code block
+        # placed with no blank line around it: a line break after a label beyond such a stop is outside code, and a cut.
+        stops = {
+            "a blank line in a list item": "- Item `one\n\n  Section path: Examples<br>Standard and `x` more.\n- Next.",
+            "the next list item": "- Item `one\n- Section path: Examples<br>Standard and `x` more.\n- Next.",
+            "a code block with no blank line": (
+                "- Run `one\n  ```\n  echo two\n  ```\n  Section path: Examples<br>Standard and `x` more.\n- Next."
+            ),
+        }
+        for shape, block in stops.items():
+            with self.subTest(shape):
+                _, chunks = ingest.chunk_page(f"# Guide\n\n## Limits\n\n{block}\n", "", 6000)
+                body = next(c.body for c in chunks if "Examples<br>" in c.body)
+                after = body[body.index("Examples<br>"):]
+                self.assertIn(f"{ingest.SECTION_PATH}Guide > Limits", after[: after.index("Standard")], body)
         # A line break after a label outside code is still a cut where a span the line before opened closes on its line,
         # and another span follows the break.
         markdown = "# Guide\n\n## Limits\n\nText `one\ntwo` and Section path: Examples<br>Standard and `x` more.\n"
@@ -1715,9 +1730,9 @@ class WriteLoopTests(unittest.TestCase):
 
     def test_a_write_in_flight_for_an_earlier_text_is_followed_before_the_new_text_is_sent(self) -> None:
         # A chunk queued, then its text changed before that write finished, by a refresh of the page or by a release
-        # that writes every chunk differently, its id unchanged: the next write follows the queued write by its id and
-        # sends no second write of the chunk beside it, and status counts it pending; the write after that sends the
-        # new text. A forced write follows it too, then sends the new text once it has landed.
+        # that writes every chunk differently, its id unchanged: status counts it pending, and the next write follows
+        # the queued write by its id, sending no second write of the chunk beside it, then sends the new text once the
+        # followed one has ended, forced or not: the chunk then stands written, never reported done unsent.
         for forced in (False, True):
             with self.subTest(forced=forced):
                 self.setUp()
@@ -1738,15 +1753,18 @@ class WriteLoopTests(unittest.TestCase):
                 self.assertEqual(status["instances"][INSTANCE]["pending"], 1)
                 self.mode("ok")
                 extra = ("--force",) if forced else ()
-                self.write("--chunks", beta, "--status-timeout", "1", *extra)
-                self.assertEqual(self.calls("--no-wait"), sent + (1 if forced else 0))
+                code, report = self.write("--chunks", beta, "--status-timeout", "1", *extra)
+                self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
+                self.assertEqual(self.calls("--no-wait"), sent + 1)
                 # The followed write's outcome is logged under the text it sent, never the new one.
                 rows = [r for r in ingest.read_jsonl(Path(self.run_dir, "state.jsonl")) if r["chunk"] == beta]
                 followed = [r["hash"] for r in rows if r.get("write_id") == rows[1]["write_id"]]
                 self.assertEqual(len(set(followed)), 1, rows)
-                if not forced:
-                    self.write("--chunks", beta)
-                    self.assertEqual(self.calls("--no-wait"), sent + 1)
+                _, status = run_main(["status", "--run", self.run_dir])
+                self.assertEqual(status["instances"][INSTANCE].get("outdated", 0), 0)
+                code, report = self.write("--chunks", beta)
+                self.assertEqual((code, report["instances"][INSTANCE]["already_written"]), (0, 1))
+                self.assertEqual(self.calls("--no-wait"), sent + 1)
                 self.tearDown()
 
     def refreshed_beta(self) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1796,6 +1814,23 @@ class WriteLoopTests(unittest.TestCase):
                 self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
                 self.assertEqual(self.calls("--no-wait"), 1)
                 self.tearDown()
+
+    def test_a_new_text_resent_past_an_earlier_unknown_write_and_refused_reads_as_refused(self) -> None:
+        # Once --resend-unknown has sent the new text past an earlier text's unknown write, the new text's own outcome
+        # decides: refused, it reads as refused, and --resend-refused sends it again.
+        old, new = self.refreshed_beta()
+        state = Path(self.run_dir, "state.jsonl")
+        ingest.append_log(state, [{"at": "then", "instance": INSTANCE, "chunk": old["id"], "hash": old["hash"],
+                                   "url": old["url"], "status": "sending"}])
+        self.mode("refused")
+        code, report = self.write("--chunks", new["id"], "--resend-unknown")
+        self.assertEqual((code, report["instances"][INSTANCE]["refused"]), (1, 1))
+        _, status = run_main(["status", "--run", self.run_dir])
+        self.assertEqual((status["instances"][INSTANCE]["refused"], status["instances"][INSTANCE]["unknown"]), (1, 0))
+        self.mode("ok")
+        code, report = self.write("--chunks", new["id"], "--resend-refused")
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
+        self.assertEqual(self.calls("--no-wait"), 2)
 
     def test_a_followed_earlier_text_s_write_too_old_to_look_up_says_what_each_check_does(self) -> None:
         # A followed write of an earlier text whose status is gone is logged unknown under the text it sent, and its

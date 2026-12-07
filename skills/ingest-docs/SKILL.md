@@ -591,7 +591,9 @@ the Console shows what the run used.
   before the answer arrived), or the write is too old for its status to be looked up. It may
   already be stored, so it is not sent again on its own. (`failed` means it was certainly not
   stored.) A chunk whose earlier text's write is unknown is held the same way, and its new text
-  is not sent beside it: settling it below settles that earlier write.
+  is not sent beside it: settling it below settles that earlier write. Check that one against a
+  value only the earlier text held (the page as it stood then), never the chunk file, which now
+  holds the new text; with no such value at hand, the check cannot settle it.
   The report lists each under `unknown` with its chunk and reason, including those held back
   from earlier runs. [Check whether each landed](#checking-what-is-stored), and settle it:
   - **found** → `write --chunks <ids> --instance <id> --mark-stored`, naming the one instance
