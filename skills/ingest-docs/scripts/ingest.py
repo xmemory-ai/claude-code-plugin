@@ -34,6 +34,7 @@ Each command prints one JSON document on stdout; progress goes to stderr.
 from __future__ import annotations
 
 import argparse
+import bisect
 import concurrent.futures
 import functools
 import hashlib
@@ -1600,11 +1601,15 @@ def line_code_spans(lines: list[str], apart: set[int], opening: set[int]) -> dic
             starts.append(at)
             at += len(lines[n]) + 1
         for begin, end in code_spans("\n".join(lines[n] for n in paragraph)):
-            for n, start in zip(paragraph, starts):
+            # Only the lines the span covers are visited: from the one it opens on to the one it closes on.
+            j = bisect.bisect_right(starts, begin) - 1
+            while j < len(paragraph) and starts[j] < end:
+                n, start = paragraph[j], starts[j]
                 # The line's own columns, its end included, that the span covers.
                 first, last = max(begin, start), min(end, start + len(lines[n]) + 1)
                 if first < last:
                     spans.setdefault(n, []).append((first - start, last - start))
+                j += 1
     return spans
 
 
@@ -2257,8 +2262,10 @@ class Task:
     # held_shared_source): no fresh copy of it is sent.
     fresh_held: str = ""
     # The followed write is of an earlier text of the chunk: `chunk` carries that text's hash, so its outcome is logged
-    # under the text it sent, never the current one.
+    # under the text it sent, never the current one, and `current` is the chunk as the manifest has it now, which is
+    # sent once the followed write has ended.
     follows_earlier: bool = False
+    current: dict[str, Any] | None = None
 
 
 @dataclass
@@ -2438,22 +2445,24 @@ class Writer:
                 self.log(task, "pending" if state == "pending" else "queued", write_id, error)
                 return Outcome(task, state, write_id, error)
             # Under --force the earlier copy is only waited for, so two never run at once; the
-            # chunk is then sent again below, and the report is the new write's. A fresh copy of a chunk held for a
-            # repeated path or a shared source (`Task.fresh_held`) is not sent: the report is the followed write's, with
-            # the copy held beside it.
+            # chunk is then sent again below, and the report is the new write's. So is a followed write of an earlier
+            # text of the chunk once it has ended (`Task.follows_earlier`): its outcome is that text's, and the current
+            # text is sent below. A fresh copy of a chunk held for a repeated path or a shared source
+            # (`Task.fresh_held`) is not sent: the report is the followed write's, with the copy held beside it.
             held = task.fresh_held
+            resend = self.force or task.follows_earlier
             if state == "completed":
                 self.log(task, "completed", write_id)
-                if not self.force or held:
+                if not resend or held:
                     pilot = self.report(task, functools.partial(self.completed_write, task, write_id)) if self.sync else None
-                    return Outcome(task, "completed", write_id, pilot=pilot, held_fresh=held if self.force else "")
+                    return Outcome(task, "completed", write_id, pilot=pilot, held_fresh=held if resend else "")
             elif state == "refused":
                 # Nothing of it was stored, and it is held: sent again only under --force or
                 # --resend-refused, once what the rejection names is fixed.
                 self.log(task, "refused", write_id, error, task.rejection)
-                if not self.force or held:
+                if not resend or held:
                     return Outcome(task, "refused", write_id, error, rejection=task.rejection,
-                                   held_fresh=held if self.force else "")
+                                   held_fresh=held if resend else "")
             elif state == "not_found":
                 if not self.force or held:
                     # A write's status can be looked up for a limited time, so one sent long ago
@@ -2473,6 +2482,10 @@ class Writer:
                 self.log(task, "failed", write_id, error)
                 if held:
                     return Outcome(task, "failed", write_id, error, held_fresh=held)
+        if task.current is not None:
+            # The followed write of an earlier text has ended: what is sent now is the current text, as the manifest
+            # has it.
+            task.chunk = dict(task.current)
         # The text sent is what the log records, so a chunk rewritten mid-run is not mistaken for sent.
         try:
             text = (self.run.root / task.chunk["file"]).read_text(encoding="utf-8")
@@ -2871,8 +2884,9 @@ class WriteLog:
             return ChunkState("pending", held)
         # One that may still land and cannot be followed, sent with no id back (a run stopped after sending it) or
         # unknown since: the chunk waits on a check as one of its own text would (`unknown`), so no second write goes
-        # out beside it; --mark-stored then records that attempt, of its own text, as stored.
-        if held is not None and held.status != "completed":
+        # out beside it; --mark-stored then records that attempt, of its own text, as stored. Once this text was sent
+        # after it (--resend-unknown), this text's own outcome decides, below.
+        if held is not None and held.status != "completed" and not (mine and tried.index(mine[-1]) > tried.index(held)):
             return ChunkState("unknown", held)
         news = [a for a in mine if a.status != "failed"]
         if news and news[-1].status == "refused":
@@ -3073,7 +3087,8 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
                 attempt = state.attempt
                 earlier = resume is not None and attempt is not None and attempt.hash != chunk["hash"]
                 sent = dict(chunk, hash=attempt.hash, url=attempt.url or chunk.get("url", "")) if earlier else chunk
-                tasks.append(Task(sent, instance, resume, fresh_held=fresh_held, follows_earlier=earlier))
+                tasks.append(Task(sent, instance, resume, fresh_held=fresh_held, follows_earlier=earlier,
+                                  current=chunk if earlier else None))
     total = len(tasks)
     progress(f"[write] {total} writes to send ({'pilot' if args.sync else 'bulk'}, {args.concurrency} at a time)")
     started = time.monotonic()
