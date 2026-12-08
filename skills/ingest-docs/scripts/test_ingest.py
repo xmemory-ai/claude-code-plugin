@@ -1715,6 +1715,37 @@ class WriteLoopTests(unittest.TestCase):
         code, report = self.write("--all")
         self.assertEqual((code, report["instances"][INSTANCE]["held_repeated_path"]), (1, 1))
 
+    def test_a_refresh_that_failed_to_publish_its_manifest_sends_no_chunk_whose_file_it_rewrote(self) -> None:
+        # A refresh rewrites the chunk files, then publishes the manifest that describes them. Should that last step
+        # fail, the manifest left in place describes other text, and the holds decided on its rows do not hold for
+        # what the files now say: the second `Limits` would be sent under the first one's key. A chunk whose file no
+        # longer has its row's hash is sent by no write until a `prepare` publishes a manifest for it.
+        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n")
+        run_main(["prepare", "--run", self.run_dir, "--refresh"])
+        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n")
+        publish = ingest.write_jsonl
+
+        def manifest_not_published(path: Path, rows: Any) -> None:
+            if path.name == "manifest.jsonl":
+                raise OSError("No space left on device")
+            publish(path, rows)
+
+        with mock.patch.object(ingest, "write_jsonl", side_effect=manifest_not_published):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(ingest.main(["prepare", "--run", self.run_dir, "--refresh"]), 1)
+        code, report = self.write("--all")
+        self.assertNotEqual(code, 0)
+        counts = report["instances"][INSTANCE]
+        self.assertEqual((counts["completed"], counts["failed"], counts["held_repeated_path"]), (2, 1, 0))
+        self.assertEqual(self.calls("--no-wait"), 2)
+        [failure] = report["failures"]
+        self.assertIn("run `prepare`", failure["error"])
+        # Once a prepare publishes the manifest, the repeated path is held, as after any refresh that repeats one.
+        run_main(["prepare", "--run", self.run_dir, "--refresh"])
+        code, report = self.write("--all")
+        self.assertEqual((code, report["instances"][INSTANCE]["held_repeated_path"]), (1, 1))
+        self.assertEqual(self.calls("--no-wait"), 2)
+
     def test_a_refresh_that_puts_an_h1_after_the_text_before_the_first_heading_keeps_that_text_s_section(self) -> None:
         def preamble_section() -> str:
             for path in Path(self.run_dir, "chunks").glob("*.md"):
