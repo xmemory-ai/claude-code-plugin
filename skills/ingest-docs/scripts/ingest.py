@@ -73,6 +73,8 @@ MAY_HAVE_LANDED = "it may have landed - check whether it is stored, then --mark-
 REFUSED = "refused: "
 # How a chunk whose file no longer holds the text its manifest row describes is reported: it is not sent.
 CHUNK_CHANGED = "the chunk's file no longer matches the manifest, so nothing was sent"
+# The run config's mark of a `prepare` that has not yet published its manifest.
+PREPARING = "preparing_since"
 # What to do about a refused chunk; the report carries it when there is one.
 REFUSED_NEXT = (
     "nothing of a refused chunk was stored. For each record its refusal names: if the chunk's text states the "
@@ -1899,6 +1901,9 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
     if max_chars < 500:
         raise UsageError("--max-chars below 500 leaves no room for a section")
     config["max_chars"] = max_chars
+    # The run is marked until the manifest is published: what this rewrites before it (the chunk files and the lists of
+    # repeated paths and shared sources) describes the new manifest, not the one in place, should it stop first.
+    run.save_config({**run.load_config(), PREPARING: now_iso()})
     scoped = [p for p in pages if p.get("in_scope", True)]
     fetcher = Fetcher()
     bodies: dict[str, tuple[str, str]] = {}
@@ -2001,6 +2006,7 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
         if stale.stem not in used_ids:
             stale.unlink()
     write_jsonl(run.manifest, manifest)
+    config.pop(PREPARING, None)
     config["prepared_at"] = now_iso()
     run.save_config(config)
     sizes = sorted(row["chars"] for row in manifest)
@@ -3117,6 +3123,14 @@ def refused_entry(chunk: str, instance: str, row: dict[str, Any]) -> dict[str, A
 
 
 def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Namespace) -> int:
+    if (args.repeated_paths_keyed or args.shared_sources_keyed) and run.load_config().get(PREPARING):
+        # Each acknowledgment is given against the lists `prepare` publishes, which a prepare that stopped before it
+        # published the manifest leaves describing another manifest than the one every hold is read from.
+        raise UsageError(
+            "the last `prepare` stopped before it finished, so the lists of repeated paths and shared sources may not "
+            "describe the manifest: run `prepare` again, check them, then write with --repeated-paths-keyed or "
+            "--shared-sources-keyed"
+        )
     manifest = run.load_manifest()
     chunks = select_chunks(manifest, args)
     writer = Writer(run, cli, args)

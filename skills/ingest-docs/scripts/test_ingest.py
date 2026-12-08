@@ -1769,6 +1769,59 @@ class WriteLoopTests(unittest.TestCase):
         self.assertEqual((code, report["instances"][INSTANCE]["held_repeated_path"]), (1, 1))
         self.assertEqual(self.calls("--no-wait"), 2)
 
+    def test_no_write_takes_an_acknowledgment_while_the_last_prepare_stopped_before_it_finished(self) -> None:
+        # A prepare publishes the lists of repeated paths and shared sources, then the manifest. One that stops between
+        # them leaves lists that describe another manifest than the one every hold is read from, so no write takes
+        # --repeated-paths-keyed or --shared-sources-keyed until a prepare finishes. A write without them still runs.
+        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n")
+        run_main(["prepare", "--run", self.run_dir])
+        publish = ingest.write_jsonl
+
+        def manifest_not_published(path: Path, rows: Any) -> None:
+            if path.name == "manifest.jsonl":
+                raise OSError("No space left on device")
+            publish(path, rows)
+
+        with mock.patch.object(ingest, "write_jsonl", side_effect=manifest_not_published):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(ingest.main(["prepare", "--run", self.run_dir]), 1)
+        for flag in ("--repeated-paths-keyed", "--shared-sources-keyed"):
+            code, report = self.write("--all", flag)
+            self.assertEqual(code, 2, flag)
+            self.assertIn("run `prepare` again", report["error"])
+        self.assertEqual(self.calls("--no-wait"), 0)
+        code, report = self.write("--all")
+        self.assertNotEqual(code, 2)
+        sent = self.calls("--no-wait")
+        self.assertGreater(sent, 0)
+        run_main(["prepare", "--run", self.run_dir])
+        code, report = self.write("--all", "--repeated-paths-keyed", "--shared-sources-keyed")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.calls("--no-wait"), sent)
+
+    def test_a_prepare_that_stops_at_its_first_chunk_file_or_list_takes_no_acknowledgment_either(self) -> None:
+        # The run is marked before a prepare rewrites any chunk file or list, not only before it publishes the
+        # manifest: one that stops at the first of them already leaves files that describe no published manifest.
+        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n")
+        write_text = Path.write_text
+        for stop_at in ("chunks", "shared_sources.json"):
+            with self.subTest(stop_at=stop_at):
+                run_main(["prepare", "--run", self.run_dir])
+
+                def stopped(path: Path, *args: Any, **kwargs: Any) -> int:
+                    if stop_at in (path.parent.name, path.name):
+                        raise OSError("No space left on device")
+                    return write_text(path, *args, **kwargs)
+
+                with mock.patch.object(Path, "write_text", autospec=True, side_effect=stopped):
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        self.assertEqual(ingest.main(["prepare", "--run", self.run_dir]), 1)
+                for flag in ("--repeated-paths-keyed", "--shared-sources-keyed"):
+                    code, report = self.write("--all", flag)
+                    self.assertEqual(code, 2, flag)
+                    self.assertIn("run `prepare` again", report["error"])
+        self.assertEqual(self.calls("--no-wait"), 0)
+
     def test_a_refresh_that_puts_an_h1_after_the_text_before_the_first_heading_keeps_that_text_s_section(self) -> None:
         def preamble_section() -> str:
             for path in Path(self.run_dir, "chunks").glob("*.md"):
