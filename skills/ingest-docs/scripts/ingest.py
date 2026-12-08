@@ -56,7 +56,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Container, Iterable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -73,8 +73,6 @@ MAY_HAVE_LANDED = "it may have landed - check whether it is stored, then --mark-
 REFUSED = "refused: "
 # How a chunk whose file no longer holds the text its manifest row describes is reported: it is not sent.
 CHUNK_CHANGED = "the chunk's file no longer matches the manifest, so nothing was sent"
-# The run config's mark of a `prepare` that has not yet published its manifest.
-PREPARING = "preparing_since"
 # What to do about a refused chunk; the report carries it when there is one.
 REFUSED_NEXT = (
     "nothing of a refused chunk was stored. For each record its refusal names: if the chunk's text states the "
@@ -183,11 +181,17 @@ class Run:
     def __init__(self, root: str) -> None:
         self.root = Path(root)
         self.config = self.root / "run.json"
+        # The mark of a `prepare` that has not yet published its manifest. A file of its own, not a key of the config:
+        # `discover` saves the config without the run's lock, from a copy it may have read before the prepare began.
+        self.preparing = self.root / "preparing"
         self.pages = self.root / "pages.jsonl"
         self.skipped_file = self.root / "skipped.jsonl"
         self.page_dir = self.root / "pages"
         self.chunk_dir = self.root / "chunks"
         self.manifest = self.root / "manifest.jsonl"
+        # Every chunk id a `prepare` of the run gave, with its page's source, kept after the page leaves the manifest: a
+        # write an older version logged by its chunk alone is traced to its page through it.
+        self.chunk_pages = self.root / "chunk_pages.json"
         self.state = self.root / "state.jsonl"
         # Each instance a `write` named (`WriteLog`).
         self.instance_log = self.root / "instances.jsonl"
@@ -206,6 +210,11 @@ class Run:
         if not self.config.exists():
             return {}
         return json.loads(self.config.read_text(encoding="utf-8"))
+
+    def load_chunk_pages(self) -> dict[str, str]:
+        if not self.chunk_pages.exists():
+            return {}
+        return json.loads(self.chunk_pages.read_text(encoding="utf-8"))
 
     def save_config(self, config: dict[str, Any]) -> None:
         write_atomic(self.config, json.dumps(config, indent=2, ensure_ascii=False) + "\n")
@@ -1534,19 +1543,31 @@ def readings(text: str) -> tuple[str, str]:
     return text, re.sub(r"<[^<>\n]*>|[*_~`\\]", "", plain)
 
 
-def quoted_paths(text: str) -> list[str]:
+def quoted_paths(text: str, rows: Container[int] = ()) -> list[str]:
     """The paths a piece of the page's own text names in what reads like a path line, the label read case aside and
     under any markup (`readings`): in a list, a quote, a table cell or a heading's text alike, and wherever in a line
-    it stands, since a piece cut from a long line or paragraph can start right before it."""
+    it stands, since a piece cut from a long line or paragraph can start right before it. On a row of a table, as the
+    parse reads one (`rows`, the lines of `text` by index: `table_rows`), a cell ends at the next pipe; anywhere else a
+    pipe is part of the path, one in the prose before the label included."""
     found: dict[str, str] = {}
-    for reading in readings(text):
+    lines = [readings(line) for line in text.split("\n")]
+    for way in range(2):
+        # Read line by line, so each line keeps its index whatever a character reference in it decodes to.
+        reading = "\n".join(line[way].replace("\n", " ") for line in lines)
         for m in QUOTED_PATH.finditer(reading):
             path = m.group(1)
-            # In a table row, a cell ends at the next pipe; anywhere else a pipe is part of the path.
-            if "|" in reading[reading.rfind("\n", 0, m.start()) + 1 : m.start()]:
+            if reading.count("\n", 0, m.start(1)) in rows:
                 path = path.split("|")[0]
             found.setdefault(match_key(path), path.strip())
     return list(found.values())
+
+
+def table_rows(block: Block) -> Container[int]:
+    """The lines of a block, by index, that the parse reads as rows of a table: each line of a table, and the lines of
+    each table a list or a quote holds."""
+    if block.kind == "table":
+        return range(block.text.count("\n") + 1)
+    return {n for start, end in block.tables for n in range(start, end)}
 
 
 def shown_path(path: str) -> str:
@@ -1563,28 +1584,38 @@ def quotes_a_path(block: Block) -> bool:
     """Whether this block, a piece of one included, holds what reads like a path line of the page's own text."""
     if block.generated:
         return False
-    return block.quotes_path if block.kind == "heading" else bool(quoted_paths(block.text))
+    return block.quotes_path if block.kind == "heading" else bool(quoted_paths(block.text, table_rows(block)))
 
 
 # An HTML line break, which a reader of the write may take for the end of a line.
 LINE_BREAK = re.compile(r"<br\s*/?>", re.I)
 
 
+# Outside inline code, a backslash before an ASCII punctuation character escapes it (CommonMark), and a backtick run.
+CODE_TOKEN = re.compile(r"\\[!-/:-@\[-`{-~]|`+")
+
+
 def code_spans(text: str) -> list[tuple[int, int]]:
-    """The inline code spans of a paragraph's text, as CommonMark opens and closes them: a run of backticks up to the
-    next run of the same length, across the paragraph's line breaks too. What one holds is code, an HTML line break and
-    a line's end included."""
-    runs = [(m.start(), m.end()) for m in re.finditer(r"`+", text)]
+    """The inline code spans of a paragraph's text, as CommonMark opens and closes them: a run of backticks no backslash
+    escapes, up to the next whole run of the same length, across the paragraph's line breaks too; inside one a
+    backslash is literal, and a run that no run closes is literal text. What one holds is code, an HTML line break and a
+    line's end included."""
+    starts_by_size: dict[int, list[int]] = {}
+    for m in re.finditer(r"`+", text):
+        starts_by_size.setdefault(m.end() - m.start(), []).append(m.start())
     spans: list[tuple[int, int]] = []
-    k = 0
-    while k < len(runs):
-        start, end = runs[k]
-        close = next((j for j in range(k + 1, len(runs)) if runs[j][1] - runs[j][0] == end - start), None)
-        if close is None:
-            k += 1
+    at = 0
+    while (token := CODE_TOKEN.search(text, at)) is not None:
+        at = token.end()
+        if token.group().startswith("\\"):
             continue
-        spans.append((start, runs[close][1]))
-        k = close + 1
+        # The opening run: the rest of a run whose first backtick was escaped, or a whole one.
+        size = token.end() - token.start()
+        starts = starts_by_size.get(size, [])
+        k = bisect.bisect_left(starts, token.end())
+        if k < len(starts):
+            spans.append((token.start(), starts[k] + size))
+            at = starts[k] + size
     return spans
 
 
@@ -1620,6 +1651,38 @@ def line_code_spans(lines: list[str], apart: set[int], opening: set[int]) -> dic
     return spans
 
 
+ParsedValues = tuple[list[tuple[str, ...]], set[tuple[str, ...]], list[str], list[str]]
+
+
+def parsed_values(text: str) -> ParsedValues:
+    """What the parser reads in ``text`` that a cut must leave as it is: its tables' body rows in order, their header
+    rows, its inline code and its code blocks, each by content."""
+    body: list[tuple[str, ...]] = []
+    head: set[tuple[str, ...]] = set()
+    spans: list[str] = []
+    code: list[str] = []
+    in_head = False
+    row: list[str] | None = None
+    for token in markdown_parser().parse(text):
+        if token.type in ("thead_open", "thead_close"):
+            in_head = token.type == "thead_open"
+        elif token.type == "tr_open":
+            row = []
+        elif token.type == "tr_close" and row is not None:
+            if in_head:
+                head.add(tuple(row))
+            else:
+                body.append(tuple(row))
+            row = None
+        elif token.type == "inline":
+            if row is not None:
+                row.append(token.content)
+            spans.extend(child.content for child in token.children or [] if child.type == "code_inline")
+        elif token.type in ("fence", "code_block"):
+            code.append(token.content)
+    return body, head, spans, code
+
+
 def cut_at_quoted_lines(block: Block) -> list[Block]:
     """A paragraph, list, quote or table cut right after each of its lines, or each HTML line break, that ends what
     reads like a path line (`quoted_paths`, a label written over two lines included) when more of its text follows, so
@@ -1627,7 +1690,7 @@ def cut_at_quoted_lines(block: Block) -> list[Block]:
     there is code. A table is never cut inside its header, and each later piece of it starts with the header again, its
     separator line included, so no data row is taken for one. Each piece keeps its section, and the code it holds by its
     own lines."""
-    if not quoted_paths(block.text):
+    if not quoted_paths(block.text, table_rows(block)):
         return [block]
     lines = block.text.split("\n")
     # Code and the tables a list or a quote holds are cut as a whole: never inside, only after one that holds a label.
@@ -1698,6 +1761,18 @@ def cut_at_quoted_lines(block: Block) -> list[Block]:
             for s, e, marker, content in block.items if e > first and s < first + len(part)
         )
         pieces.append(replace(block, text=text, code=code, tables=tables, items=items))
+    # The pieces are read back as each is sent (`join_blocks`): a cut that would change what the parser reads as a
+    # table's cells, inline code or a code block (a table that a piece leaves out of the lists and quotes holding it,
+    # a backtick inside raw HTML taken to open code) is not made, and the section's path line follows the whole block.
+    whole = parsed_values(join_blocks([block]))
+    read = [parsed_values(join_blocks([piece])) for piece in pieces]
+    if (
+        [row for body, *_ in read for row in body] != whole[0]
+        or set().union(*(head for _, head, *_ in read)) != whole[1]
+        or [span for _, _, spans, _ in read for span in spans] != whole[2]
+        or [code for *_, codes in read for code in codes] != whole[3]
+    ):
+        return [block]
     return pieces
 
 
@@ -1727,7 +1802,7 @@ def assign_paths(blocks: list[Block]) -> list[str]:
     # text quotes twice, since no section of the page has it alone.
     named: list[tuple[Block, list[tuple[str, int]]]] = []
     for block in blocks:
-        quotes = [] if block.generated else quoted_paths(block.text)
+        quotes = [] if block.generated else quoted_paths(block.text, table_rows(block))
         if block.kind == "heading":
             block.quotes_path = bool(quotes)
         own = [(path_of(block), 1)] if block.opens else []
@@ -1820,7 +1895,7 @@ def chunk_page(
         # A cut through a long line can start a piece with what reads as the label though the page glued it to a word:
         # that piece holds a quoted path line too, which the report names beside the page's own.
         # A piece of a quote the page holds shows a prefix of it: only a path no reported one starts with is new.
-        for path in (p for b in held if not b.opens for p in quoted_paths(b.text)):
+        for path in (p for b in held if not b.opens for p in quoted_paths(b.text, table_rows(b))):
             if not any(match_key(r).startswith(match_key(path)) for r in repeats):
                 repeats.append(path)
         body = join_blocks(held)
@@ -1903,7 +1978,7 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
     config["max_chars"] = max_chars
     # The run is marked until the manifest is published: what this rewrites before it (the chunk files and the lists of
     # repeated paths and shared sources) describes the new manifest, not the one in place, should it stop first.
-    run.save_config({**run.load_config(), PREPARING: now_iso()})
+    write_atomic(run.preparing, now_iso() + "\n")
     scoped = [p for p in pages if p.get("in_scope", True)]
     fetcher = Fetcher()
     bodies: dict[str, tuple[str, str]] = {}
@@ -1985,13 +2060,24 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
     # sources compared are the pages in scope, one that failed to load included, and every source a write of this run
     # may have stored records under, though its page has left the scope since.
     listed = list(dict.fromkeys([*(row["url"] for row in manifest), *(page["url"] for page in scoped)]))
+    # A write an older version logged by its chunk alone is traced to its page through the chunk ids every prepare of
+    # the run gave, the manifest this one replaces included (a run an older version prepared has no other record).
+    chunk_pages = run.load_chunk_pages()
+    for row in [*read_jsonl(run.manifest), *manifest]:
+        chunk_pages.setdefault(row["id"], row["url"])
+    write_atomic(run.chunk_pages, json.dumps(chunk_pages, ensure_ascii=False, indent=1) + "\n")
     # Each attempt by its newest outcome: one refused, or failed before anything was stored, stored nothing.
-    written = {
-        attempt.url
-        for attempts in WriteLog(run).attempts.values()
+    held = [
+        attempt.url or chunk_pages.get(chunk, "")
+        for (_, chunk), attempts in WriteLog(run).attempts.items()
         for attempt in attempts
-        if attempt.url and attempt.status in MAY_HOLD
-    }
+        if attempt.status in MAY_HOLD
+    ]
+    written = set(filter(None, held))
+    # One whose page no record of the run names may have stored records under any page's source: every page discovered
+    # is compared, in scope or not.
+    if not all(held):
+        written |= {page["url"] for page in pages}
     sources = [*listed, *sorted(written - set(listed))]
     by_source: dict[str, dict[str, str]] = {}
     for url in sources:
@@ -2006,7 +2092,7 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
         if stale.stem not in used_ids:
             stale.unlink()
     write_jsonl(run.manifest, manifest)
-    config.pop(PREPARING, None)
+    run.preparing.unlink(missing_ok=True)
     config["prepared_at"] = now_iso()
     run.save_config(config)
     sizes = sorted(row["chars"] for row in manifest)
@@ -2296,6 +2382,9 @@ class Task:
     # sent once the followed write has ended.
     follows_earlier: bool = False
     current: dict[str, Any] | None = None
+    # A write of a page under a chunk id a later prepare replaced (`WriteLog.renamed_away`), only followed: its outcome
+    # is logged under that id, and the page's chunks are decided once it has ended.
+    renamed: bool = False
 
 
 @dataclass
@@ -2324,6 +2413,9 @@ class Writer:
         self.repeats_keyed = args.repeated_paths_keyed
         self.shared_keyed = args.shared_sources_keyed
         self.status_timeout = args.status_timeout
+        # The manifest's chunk ids and every id a prepare gave, for the page's writes under replaced ids.
+        self.current = {row["id"] for row in run.load_manifest()}
+        self.pages = run.load_chunk_pages()
         self.stop = threading.Event()
         self.stop_reason = ""
         self.lock = threading.Lock()
@@ -2364,7 +2456,9 @@ class Writer:
         --force) or a write of it already landed."""
         chunk = task.chunk
         with self.lock:
-            state = WriteLog(self.run).state(task.instance, chunk["id"], chunk["hash"])
+            log = WriteLog(self.run)
+            earlier = log.renamed_away(self.current, self.pages).get((task.instance, chunk.get("url", "")), ())
+            state = log.state(task.instance, chunk["id"], chunk["hash"], earlier)
         step = next_step(
             state, bool(chunk.get("repeated")), self.repeats_keyed, force=self.force,
             resend_refused=self.resend_refused, resend_unknown=self.resend_unknown,
@@ -2475,6 +2569,12 @@ class Writer:
                 # the next run reads this row as `unknown` instead of sending the chunk again.
                 self.log(task, "sending")
             result = self.cli.run(base + ["--", text], timeout=90)
+            if result.code == LOCAL_SPAWN_ERROR:
+                # xmemcli did not start, so this write sent nothing: its sending attempt ends unsent, and the failure
+                # is then logged as one before sending (`preflight`), which leaves an earlier text's unknown hold.
+                self.log(task, "not_sent")
+                task.sent = False
+                return None, result.error
             # Exit 8: accepted and still being processed; the answer carries the id to follow.
             if result.code in (EXIT_OK, EXIT_STILL_PROCESSING):
                 return result, ""
@@ -2516,11 +2616,15 @@ class Writer:
             # text is sent below. A fresh copy of a chunk held for a repeated path or a shared source
             # (`Task.fresh_held`) is not sent: the report is the followed write's, with the copy held beside it.
             held = task.fresh_held
-            resend = self.force or task.follows_earlier
+            resend = (self.force or task.follows_earlier) and not task.renamed
             if state == "completed":
                 self.log(task, "completed", write_id)
                 if not resend or held:
-                    pilot = self.report(task, functools.partial(self.completed_write, task, write_id)) if self.sync else None
+                    pilot = (
+                        self.report(task, functools.partial(self.completed_write, task, write_id))
+                        if self.sync and not task.renamed
+                        else None
+                    )
                     return Outcome(task, "completed", write_id, pilot=pilot, held_fresh=held if resend else "")
             elif state == "refused":
                 # Nothing of it was stored, and it is held: sent again only under --force or
@@ -2533,7 +2637,7 @@ class Writer:
                 # A write's status can be looked up for a limited time, so one sent long ago whose status is gone has
                 # most likely landed. Sending it again would be a second copy; --force sends it anyway. Either way its
                 # end is logged under the text it sent, so no later decision reads it as still in flight.
-                if self.force and not held:
+                if self.force and not held and not task.renamed:
                     error = (
                         "this write of an earlier text of the chunk is too old to look up; it most likely landed, "
                         "and --force sends the new text"
@@ -2546,7 +2650,7 @@ class Writer:
                         "this write of an earlier text of the chunk is too old to look up; it most likely landed "
                         "(check whether it is stored: if it is, --mark-stored records it and the next write sends "
                         "the new text; if not, --resend-unknown sends the new text)"
-                        if task.follows_earlier
+                        if task.follows_earlier or task.renamed
                         else "this write is too old to look up; it most likely landed "
                         "(check whether it is stored, then --mark-stored or --resend-unknown)"
                     )
@@ -2554,7 +2658,7 @@ class Writer:
                     return Outcome(task, "unknown", write_id, error, held_fresh=held if self.force else "")
             else:
                 self.log(task, "failed", write_id, error)
-                if held:
+                if held or task.renamed:
                     return Outcome(task, "failed", write_id, error, held_fresh=held)
         if task.current is not None:
             # The followed write of an earlier text has ended: what is sent now is the current text, as the manifest
@@ -2882,6 +2986,8 @@ class Attempt:
     write_id: str | None = None
     # The page's source, as the row that sent it named it: kept whatever later rows carry.
     url: str = ""
+    # Where the row that started it stands in the log, so attempts at different chunks are ordered.
+    seq: int = 0
 
     @property
     def status(self) -> str:
@@ -2895,6 +3001,8 @@ class ChunkState:
     name: str  # completed | pending | unknown | refused | failed | outdated | not_written
     attempt: Attempt | None = None  # the attempt that decides it
     refused_since: bool = False  # completed, then a rewrite of the same text was refused
+    # The page's writes under ids a later prepare replaced that hold it (`WriteLog.renamed_away`), `attempt` among them.
+    earlier: tuple[Attempt, ...] = ()
 
 
 class WriteLog:
@@ -2908,6 +3016,7 @@ class WriteLog:
     def __init__(self, run: Run) -> None:
         self.attempts: dict[tuple[str, str], list[Attempt]] = {}
         self.instances: list[str] = []
+        self.rows = 0
         # An instance id is read in one spelling, so rows a run logged under another are the same instance's.
         for row in read_jsonl(run.instance_log):
             self.name(row["instance"].lower())
@@ -2920,11 +3029,12 @@ class WriteLog:
 
     def add(self, row: dict[str, Any]) -> None:
         self.name(row["instance"])
+        self.rows += 1
         attempts = self.attempts.setdefault((row["instance"], row["chunk"]), [])
         # A failure before anything was sent (`preflight`) is an attempt of its own, so it ends none that was sent.
         attempt = None if row["status"] == "sending" or row.get("preflight") else self._attempt_of(attempts, row)
         if attempt is None:
-            attempts.append(Attempt(row["hash"], row, row.get("write_id"), str(row.get("url") or "")))
+            attempts.append(Attempt(row["hash"], row, row.get("write_id"), str(row.get("url") or ""), self.rows))
             return
         attempt.row = row
         attempt.write_id = row.get("write_id") or attempt.write_id
@@ -2942,7 +3052,24 @@ class WriteLog:
             return None  # an id no attempt of this text was given as it left
         return newest
 
-    def state(self, instance: str, chunk: str, text_hash: str) -> ChunkState:
+    def renamed_away(
+        self, current: Container[str], pages: dict[str, str]
+    ) -> dict[tuple[str, str], tuple[Attempt, ...]]:
+        """Per instance and page source, the writes that may still land of the page's chunks under ids the manifest
+        (`current`) no longer gives, as after a release that names a page's chunks otherwise: each such chunk's newest
+        attempt that may hold, while it is not completed.
+        Its page is the source its row named, else the one a `prepare` gave its id (`Run.chunk_pages`)."""
+        found: dict[tuple[str, str], list[Attempt]] = {}
+        for (instance, chunk), attempts in self.attempts.items():
+            if chunk in current:
+                continue
+            held = next((a for a in reversed(attempts) if a.status in MAY_HOLD), None)
+            url = (held.url or pages.get(chunk, "")) if held is not None else ""
+            if held is not None and held.status != "completed" and url:
+                found.setdefault((instance, url), []).append(held)
+        return {key: tuple(attempts) for key, attempts in found.items()}
+
+    def state(self, instance: str, chunk: str, text_hash: str, earlier: tuple[Attempt, ...] = ()) -> ChunkState:
         """Where `instance` stands with the text `text_hash` of `chunk`, the newest attempt deciding.
 
         The newest attempt that may have been stored is what the instance holds: this text (`completed`, `pending` while
@@ -2950,8 +3077,17 @@ class WriteLog:
         still in flight by its id has been followed (`pending`). A write that certainly did not
         land, failed, refused or never sent, leaves the instance holding what it held. A failed attempt says nothing of
         the text either, so a refusal of it before still stands: the text is `refused` until it is sent again.
+        A write of the chunk's page under an id a later prepare replaced (`earlier`, `renamed_away`) holds the chunk as
+        one of its own would, until a write of the chunk leaves after it.
         """
         tried = [a for a in self.attempts.get((instance, chunk), []) if a.status != "not_sent"]
+        left = [a for a in tried if not a.row.get("preflight")]
+        gating = tuple(a for a in earlier if not left or a.seq > left[-1].seq)
+        followed = next((a for a in gating if a.status in ("queued", "pending") and a.write_id), None)
+        if followed is not None:
+            return ChunkState("pending", followed, earlier=gating)
+        if gating:
+            return ChunkState("unknown", gating[0], earlier=gating)
         held = next((a for a in reversed(tried) if a.status in MAY_HOLD), None)
         mine = [a for a in tried if a.hash == text_hash]
         if held is not None and held.hash == text_hash:
@@ -3081,19 +3217,22 @@ def mark_stored(run: Run, instances: list[str], args: argparse.Namespace) -> int
     does not store them a second time.
     """
     log = WriteLog(run)
+    manifest = run.load_manifest()
+    renamed = log.renamed_away({row["id"] for row in manifest}, run.load_chunk_pages())
     marked, left = [], []
     rows = []
-    for chunk in select_chunks(run.load_manifest(), args):
+    for chunk in select_chunks(manifest, args):
         for instance in instances:
-            state = log.state(instance, chunk["id"], chunk["hash"])
+            state = log.state(instance, chunk["id"], chunk["hash"], renamed.get((instance, chunk["url"]), ()))
             entry = {"chunk": chunk["id"], "instance": instance}
             if state.name == "unknown" and state.attempt is not None:
                 # The attempt that may have landed is what is marked, of the current text or an earlier one, with its
-                # page's source, so `prepare` knows records may be stored under it.
-                attempt = state.attempt
-                rows.append({"at": now_iso(), **entry, "hash": attempt.hash, "url": attempt.url or chunk.get("url", ""),
-                             "status": "completed",
-                             "note": "marked stored after a check"})
+                # page's source, so `prepare` knows records may be stored under it; when the page's writes under ids a
+                # later prepare replaced hold the chunk, each of those is marked, under its own id.
+                for attempt in state.earlier or (state.attempt,):
+                    rows.append({"at": now_iso(), **entry, "chunk": attempt.row["chunk"], "hash": attempt.hash,
+                                 "url": attempt.url or chunk.get("url", ""), "status": "completed",
+                                 "note": "marked stored after a check"})
                 marked.append(entry)
             else:
                 left.append({**entry, "status": state.name})
@@ -3123,7 +3262,7 @@ def refused_entry(chunk: str, instance: str, row: dict[str, Any]) -> dict[str, A
 
 
 def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Namespace) -> int:
-    if (args.repeated_paths_keyed or args.shared_sources_keyed) and run.load_config().get(PREPARING):
+    if (args.repeated_paths_keyed or args.shared_sources_keyed) and run.preparing.exists():
         # Each acknowledgment is given against the lists `prepare` publishes, which a prepare that stopped before it
         # published the manifest leaves describing another manifest than the one every hold is read from.
         raise UsageError(
@@ -3151,9 +3290,43 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
     repeats_keyed, shared_keyed = args.repeated_paths_keyed, args.shared_sources_keyed
     held_repeated: list[dict[str, Any]] = []
     held_shared: list[dict[str, Any]] = []
+
+    def perform(task: Task) -> Outcome:
+        try:
+            return writer.perform(task)
+        except Exception as exc:  # one broken chunk must not cost the report for the rest
+            error = f"{exc.__class__.__name__}: {exc}"
+            try:
+                writer.log(task, "failed", error=error)
+            except OSError:
+                pass
+            return Outcome(task, "failed", error=error)
+
+    # A release that names a page's chunks otherwise leaves the page's writes under the earlier ids in the log: each
+    # still in flight by its id is followed first, its outcome logged under its own id, and the page's chunks are then
+    # decided on what it left, so none is sent beside a write of the page that may still land (`WriteLog.state`).
+    pages = {chunk["url"] for chunk in chunks}
+    follows = [
+        Task({"id": attempt.row["chunk"], "hash": attempt.hash, "url": url}, instance, attempt.write_id, renamed=True)
+        for (instance, url), attempts in log.renamed_away(writer.current, writer.pages).items()
+        if instance in instances and url in pages
+        for attempt in attempts
+        if attempt.status in ("queued", "pending") and attempt.write_id
+    ]
+    interrupted = False
+    if follows:
+        progress(f"[write] following {len(follows)} writes of pages a later `prepare` named otherwise")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.concurrency)) as first:
+            try:
+                list(first.map(perform, follows))
+            except KeyboardInterrupt:
+                interrupted = True
+                writer.halt("interrupted; rerun the same command to resume")
+        log = WriteLog(run)
+    renamed = log.renamed_away(writer.current, writer.pages)
     for chunk in chunks:
         for instance in instances:
-            state = log.state(instance, chunk["id"], chunk["hash"])
+            state = log.state(instance, chunk["id"], chunk["hash"], renamed.get((instance, chunk["url"]), ()))
             row = state.attempt.row if state.attempt is not None else {}
             step = next_step(
                 state, bool(chunk.get("repeated")), repeats_keyed, force=args.force,
@@ -3165,9 +3338,18 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
             elif step == "hold_refused":
                 counts[instance]["refused"] += 1
                 held_refused.append(refused_entry(chunk["id"], instance, row))
+            elif step == "follow" and state.earlier:
+                # Followed above and still in flight: the chunk waits for it.
+                counts[instance]["pending"] += 1
             elif step == "hold_unknown":
                 counts[instance]["unknown"] += 1
-                reason = row.get("error") or f"{MAY_HAVE_LANDED}: the run stopped while this write was being sent"
+                reason = (
+                    f"{MAY_HAVE_LANDED}: a write of this page under chunk id {row['chunk']}, which a later `prepare` "
+                    "named otherwise, may have landed (check whether it is stored: if it is, --mark-stored on this "
+                    "chunk records it; if not, --resend-unknown sends the page's chunks)"
+                    if state.earlier
+                    else row.get("error") or f"{MAY_HAVE_LANDED}: the run stopped while this write was being sent"
+                )
                 held.append({"chunk": chunk["id"], "instance": instance, "error": reason})
             elif step in ("hold_repeated", "hold_shared"):
                 bucket = "held_repeated_path" if step == "hold_repeated" else "held_shared_source"
@@ -3188,19 +3370,6 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
     total = len(tasks)
     progress(f"[write] {total} writes to send ({'pilot' if args.sync else 'bulk'}, {args.concurrency} at a time)")
     started = time.monotonic()
-
-    def perform(task: Task) -> Outcome:
-        try:
-            return writer.perform(task)
-        except Exception as exc:  # one broken chunk must not cost the report for the rest
-            error = f"{exc.__class__.__name__}: {exc}"
-            try:
-                writer.log(task, "failed", error=error)
-            except OSError:
-                pass
-            return Outcome(task, "failed", error=error)
-
-    interrupted = False
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.concurrency))
     futures = [pool.submit(perform, task) for task in tasks]
     try:
@@ -3407,6 +3576,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     run = Run(args.run)
     manifest = run.load_manifest()
     log = WriteLog(run)
+    renamed = log.renamed_away({row["id"] for row in manifest}, run.load_chunk_pages())
     # What a plain `write` would do with each chunk (`next_step`), counted: a held chunk under its reason, one it would
     # send under where it stands (`outdated`: an earlier text of it was written).
     counted = {"skip": "completed", "follow": "pending", "hold_refused": "refused", "hold_unknown": "unknown",
@@ -3419,7 +3589,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             0,
         )
         for chunk in manifest:
-            state = log.state(instance, chunk["id"], chunk["hash"])
+            state = log.state(instance, chunk["id"], chunk["hash"], renamed.get((instance, chunk["url"]), ()))
             step = next_step(
                 state, bool(chunk.get("repeated")), False, shared_held=bool(chunk.get("shared_source")),
             )

@@ -216,7 +216,8 @@ cannot be passed to the CLI: shorten that section in the source before writing. 
 `pages_repeating_a_heading_path` too, with a few of its `repeated_heading_paths`: the pages that use
 one heading path for more than one section, which the keys below must allow for (the report shows
 20; the file `repeated_paths_file` lists every such page with every such path, and a write passing
-`--repeated-paths-keyed` sends them all, so check them all), and
+`--repeated-paths-keyed` sends every such chunk it selects that is due, so check every listed path
+before acknowledging a `write --all`), and
 `pages_sharing_a_source` with its `shared_sources`: pages whose `Source:` lines xmemory may read
 as one ([Keys](#keys-settle-them-in-the-pilot)); the report shows 20 of them, and the file
 `shared_sources_file` lists every one with every page. Leave `--max-chars` alone unless the pilot gives
@@ -457,7 +458,8 @@ Check, and say what you see:
   refuses such a write (`refused`, below). Fix the key or the description that should fill it.
 - **`refused`** — nothing of that write was stored: a record extracted from the chunk leaves out a
   key part, is a new record without a required field that has no default, or would clear a
-  required field (an update that leaves a required field out keeps the stored value). The report
+  required field with no later change in the write giving it a value again or deleting the
+  record (an update that leaves a required field out keeps the stored value). The report
   lists the chunk under
   `refused` with the server's message, which gives a line with its fix for each of up to 20
   incomplete records, and those records under `records_to_fix` (up to 100 a write, with
@@ -552,7 +554,8 @@ the Console shows what the run used.
   again, it is written or held like any other chunk.
 - **`refused`** — nothing of that write was stored: a record extracted from the chunk leaves out a
   key part, is a new record without a required field that has no default, or would clear a
-  required field (an update that leaves a required field out keeps the stored value). The report
+  required field with no later change in the write giving it a value again or deleting the
+  record (an update that leaves a required field out keeps the stored value). The report
   lists them under
   `refused`, including those held from earlier runs, with the server's message (a line with its
   fix for each of up to 20 incomplete records) and those records under `records_to_fix`; it lists
