@@ -401,7 +401,7 @@ class ChunkingTests(unittest.TestCase):
                 if headings:
                     self.assertTrue(repeated, (size, label))
 
-    def test_text_before_the_first_heading_keeps_the_page_title_whatever_is_packed_after_it(self) -> None:
+    def test_text_under_the_first_h1_keeps_the_page_title_whatever_is_packed_after_it(self) -> None:
         markdown = "# Guide\n\nIntro limit is 3.\n\n## Alpha\n\nAlpha limit is 5.\n\n## Beta\n\n" + "word " * 400 + "\n"
         for size in (300, 600, 1500, 6000):
             title, chunks = ingest.chunk_page(markdown, "", size)
