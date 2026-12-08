@@ -328,6 +328,10 @@ without it.
 | `admin_list_api_keys`, `admin_get_api_key` | Inspect your API keys' metadata and role assignments; never a secret. |
 | `admin_list_mintable_roles`, `admin_create_api_key` | Create a key no wider than this one, bound to one cluster; list the roles it may have first. Refused on an entry authorized on xmemory's page; `xmemcli org create key` does the same. |
 
+Schemas are sent as XMD only. To convert a JSON Schema, run
+`xmemcli xmd convert <file> --key TYPE=FIELD` (xmemcli 3.0.0 or later) offline, stating each
+object type's key, then send the XMD it writes.
+
 ## Support & legal
 
 - Docs: https://xmemory.ai/mcp
