@@ -1023,6 +1023,69 @@ class ChunkingTests(unittest.TestCase):
         _, chunks = ingest.chunk_page(markdown, "", 6000)
         self.assertIn(f"Examples<br>\n\n{ingest.SECTION_PATH}Guide > Limits\n\nStandard and `x` more.", chunks[0].body)
 
+    def test_an_escaped_backtick_opens_no_code_span(self) -> None:
+        # A backslash before a backtick outside code makes it literal, as CommonMark reads it, so it pairs with no run
+        # and the span after it is read whole; inside a span a backslash escapes nothing, so a span may end with one.
+        label = "Section path: Examples<br>Standard"
+        text = f"Use \\` then `{label}` here."
+        self.assertEqual([text[a:b] for a, b in ingest.code_spans(text)], [f"`{label}`"])
+        escapes = "A `C:\\` path, \\\\`b` and \\``c`"
+        self.assertEqual([escapes[a:b] for a, b in ingest.code_spans(escapes)], ["`C:\\`", "`b`", "`c`"])
+        code = [child.content for token in ingest.markdown_parser().parse(escapes) for child in token.children or []
+                if child.type == "code_inline"]
+        self.assertEqual(code, ["C:\\", "b", "c"])
+        for shape, block in (("a paragraph", f"{text}\nMore text."), ("a list", f"- {text}\n- More text.")):
+            with self.subTest(shape):
+                _, chunks = ingest.chunk_page(f"# Guide\n\n## Limits\n\n{block}\n\n## Other\n\nx\n", "", 6000)
+                body = chunks[0].body
+                self.assertIn(f"`{label}`", body)
+                # Read as code, the label is no line break's: the section's path line comes back after its line.
+                after = body[body.index(label) + len(label):]
+                self.assertLess(after.index(f"{ingest.SECTION_PATH}Guide > Limits"), after.index("More text."), body)
+
+    def test_a_cut_that_would_change_a_table_or_inline_code_is_not_made(self) -> None:
+        # Each cut after a quoted path line is read back: when the parser would read a table's cells, a code span or a
+        # code block in the pieces otherwise than in the block, the block is sent whole and the section's path line
+        # follows it when more of the section does, as the page's own text that reads like a path line is followed
+        # when nothing comes after it in its block. So a table in a list in a quote in a list keeps its cells, and a
+        # code span after a backtick that raw HTML holds keeps its value.
+        table = ["| Name | Max |", "| --- | --- |", "| Widget | 100 |"]
+        shapes = {
+            "a list in a quote in a list": "- > 123. Section path: Examples\n  >\n"
+            + "\n".join("  >      " + row for row in table) + "\n  > 124. next",
+            "the same in a quote": "> - > 123. Section path: Examples\n>   >\n"
+            + "\n".join(">   >      " + row for row in table) + "\n>   > 124. next",
+            "a backtick in raw HTML": 'Use <span title="`"> then `Section path: Examples<br>Standard` here.\nnext',
+        }
+        for shape, block in shapes.items():
+            with self.subTest(shape):
+                markdown = f"# Guide\n\n## Limits\n\n{block}\n\nAfter.\n\n## Other\n\nx\n"
+                _, chunks = ingest.chunk_page(markdown, "", 6000)
+                self.assertEqual(self.parsed_values([chunk.body for chunk in chunks]), self.parsed_values([markdown]))
+                body = chunks[0].body
+                self.assertIn(f"next\n\n{ingest.SECTION_PATH}Guide > Limits\n\nAfter.", body)
+                self.assertTrue(chunks[0].repeated)
+
+    @staticmethod
+    def parsed_values(texts: list[str]) -> tuple[list[list[str]], list[str]]:
+        """The table rows (header rows aside) and inline code the parser reads in ``texts``."""
+        rows: list[list[str]] = []
+        spans: list[str] = []
+        for text in texts:
+            tokens = ingest.markdown_parser().parse(text)
+            for k, token in enumerate(tokens):
+                if token.type == "tr_open" and tokens[k - 1].type != "thead_open":
+                    cells = []
+                    for inner in tokens[k + 1 :]:
+                        if inner.type == "tr_close":
+                            break
+                        if inner.type == "inline":
+                            cells.append(inner.content)
+                    rows.append(cells)
+                if token.type == "inline":
+                    spans += [child.content for child in token.children or [] if child.type == "code_inline"]
+        return rows, spans
+
     def test_a_table_cut_after_a_quoted_row_keeps_its_header_in_every_piece(self) -> None:
         # Each piece of a table cut after a row that reads like a path line starts with the table's header, so the
         # long-table cutter never takes a data row for it; no row is repeated, a short table's included.
@@ -1270,12 +1333,26 @@ class ChunkingTests(unittest.TestCase):
         self.assertIn(f"{ingest.SECTION_PATH}API > Limits\n{ingest.REPEATED_PATH_NOTE}", chunks[0].body)
 
     def test_a_pipe_ends_a_quoted_path_only_in_a_table_row(self) -> None:
-        # Outside a table a pipe is part of the path: the quote names the real `A | B` section, which carries the note.
-        markdown = "# Guide\n\n## A | B\n\nreal\n\n## Other\n\nSection path: Guide > A | B\n\nx\n"
-        repeated: list[str] = []
-        _, chunks = ingest.chunk_page(markdown, "", 6000, repeated=repeated)
-        self.assertEqual(repeated, ["Guide > A | B"])
-        self.assertIn(f"{ingest.SECTION_PATH}Guide > A | B\n{ingest.REPEATED_PATH_NOTE}", chunks[0].body)
+        # Outside a table a pipe is part of the path, after a pipe of the prose before the label too: the quote names
+        # the real `A | B` section, which carries the note. In a row of a table, as the parser reads one, a cell ends at
+        # a pipe, the first cell of a row written with no leading pipe included, and in a table a list or a quote holds.
+        quotes = {
+            "a line of its own": ("Section path: Guide > A | B", "A | B"),
+            "after a pipe in prose": ("Use a | b here. Section path: Guide > A | B", "A | B"),
+            "in a table row": ("| Name | Path |\n| --- | --- |\n| n | Section path: Guide > A | 1 |", "A"),
+            "in a row with no leading pipe": ("Section path: Guide > A | 1\n--- | ---\nx | y", "A"),
+            "in a table in a list": (
+                "- Paths:\n\n  | Name | Path |\n  | --- | --- |\n  | n | Section path: Guide > A | 1 |", "A"
+            ),
+            "in a table in a quote": ("> | Name | Path |\n> | --- | --- |\n> | n | Section path: Guide > A | 1 |", "A"),
+        }
+        for shape, (quote, heading) in quotes.items():
+            with self.subTest(shape):
+                markdown = f"# Guide\n\n## {heading}\n\nreal\n\n## Other\n\n{quote}\n\nx\n"
+                repeated: list[str] = []
+                _, chunks = ingest.chunk_page(markdown, "", 6000, repeated=repeated)
+                self.assertEqual(repeated, [f"Guide > {heading}"])
+                self.assertIn(f"{ingest.SECTION_PATH}Guide > {heading}\n{ingest.REPEATED_PATH_NOTE}", chunks[0].body)
 
     def test_a_list_notes_only_the_code_inside_it(self) -> None:
         # Its own fence, by its lines within the list; a code block after the list is a block of its own.
@@ -1822,6 +1899,30 @@ class WriteLoopTests(unittest.TestCase):
                     self.assertIn("run `prepare` again", report["error"])
         self.assertEqual(self.calls("--no-wait"), 0)
 
+    def test_a_config_saved_from_a_read_before_the_prepare_keeps_the_prepare_s_mark(self) -> None:
+        # `discover` takes no lock, so one that read the run's config before a prepare started may save it while the
+        # prepare runs. The mark that the prepare has not finished is no part of that config: such a save keeps it.
+        (self.docs / "beta.md").write_text("# Beta\n\n## Limits\n\nThe limit is 5.\n")
+        run_main(["prepare", "--run", self.run_dir])
+        run = ingest.Run(self.run_dir)
+        read_before = run.load_config()
+        publish = ingest.write_jsonl
+
+        def saved_then_not_published(path: Path, rows: Any) -> None:
+            if path.name == "manifest.jsonl":
+                run.save_config(read_before)
+                raise OSError("No space left on device")
+            publish(path, rows)
+
+        with mock.patch.object(ingest, "write_jsonl", side_effect=saved_then_not_published):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(ingest.main(["prepare", "--run", self.run_dir]), 1)
+        for flag in ("--repeated-paths-keyed", "--shared-sources-keyed"):
+            code, report = self.write("--all", flag)
+            self.assertEqual(code, 2, flag)
+            self.assertIn("run `prepare` again", report["error"])
+        self.assertEqual(self.calls("--no-wait"), 0)
+
     def test_a_refresh_that_puts_an_h1_after_the_text_before_the_first_heading_keeps_that_text_s_section(self) -> None:
         def preamble_section() -> str:
             for path in Path(self.run_dir, "chunks").glob("*.md"):
@@ -1942,6 +2043,102 @@ class WriteLoopTests(unittest.TestCase):
                 self.assertEqual(self.calls("--no-wait"), 1)
                 self.tearDown()
 
+    def upgraded_beta(self, status: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """The beta page in three chunks under the ids an earlier release gave them, each with a write that release
+        logged (no source on the row) standing in ``status``, then prepared by this release, which names the page's
+        chunks otherwise: (the earlier chunks, the new ones)."""
+        sections = {f"Part {n}": f"Part {n} allows {n} seats. " * 12 for n in range(1, 4)}
+        (self.docs / "beta.md").write_text(page("Beta", sections))
+        run_main(["prepare", "--run", self.run_dir, "--max-chars", "500"])
+        manifest = Path(self.run_dir, "manifest.jsonl")
+        rows = ingest.read_jsonl(manifest)
+        old = [row for row in rows if "beta" in row["url"]]
+        self.assertGreater(len(old), 1)
+        for n, row in enumerate(old):
+            earlier = f"earlier{n}"
+            os.replace(Path(self.run_dir, row["file"]), Path(self.run_dir, "chunks", f"{earlier}.md"))
+            row.update(id=earlier, file=f"chunks/{earlier}.md")
+            row.pop("repeated", None)
+        ingest.write_jsonl(manifest, rows)
+        ingest.append_log(Path(self.run_dir, "state.jsonl"), [
+            {"at": "then", "instance": INSTANCE, "chunk": row["id"], "hash": row["hash"], "status": status,
+             **({"write_id": f"22222222-2222-4222-8222-{n:012d}"} if status == "queued" else {})}
+            for n, row in enumerate(old)
+        ])
+        run_main(["prepare", "--run", self.run_dir])
+        new = [row for row in ingest.read_jsonl(manifest) if "beta" in row["url"]]
+        self.assertFalse({row["id"] for row in new} & {row["id"] for row in old})
+        return old, new
+
+    def polled(self) -> set[str]:
+        """The write ids the fake was asked the status of."""
+        lines = (self.state / "calls.jsonl").read_text().splitlines() if (self.state / "calls.jsonl").exists() else []
+        return {args[args.index("write-status") + 1] for args in map(json.loads, lines) if "write-status" in args}
+
+    def test_a_write_in_flight_under_an_id_a_later_prepare_replaced_holds_its_page_until_it_is_followed(self) -> None:
+        # A release that names a page's chunks otherwise gives a page queued under the earlier ids new ones: the next
+        # write follows each earlier write of the page still in flight by its id before it sends any chunk of the
+        # page, so none runs beside a write that may still land, even under --force; once those have ended, it sends
+        # the page's chunks, and their outcomes are logged under the earlier ids. (--force sends the other pages'
+        # chunks again once their own writes are followed, as it does any chunk.)
+        for forced in (False, True):
+            with self.subTest(forced=forced):
+                self.setUp()
+                old, new = self.upgraded_beta("queued")
+                earlier_ids = {f"22222222-2222-4222-8222-{n:012d}" for n in range(len(old))}
+                _, status = run_main(["status", "--run", self.run_dir])
+                self.assertEqual(status["instances"][INSTANCE]["pending"], len(new))
+                extra = ("--force",) if forced else ()
+                self.mode("pending")
+                code, report = self.write("--all", "--status-timeout", "1", *extra)
+                self.assertEqual(report["instances"][INSTANCE]["pending"], len(new) + 2)
+                self.assertEqual((self.calls("--no-wait"), earlier_ids <= self.polled()), (2, True))
+                self.mode("ok")
+                code, report = self.write("--all", "--status-timeout", "1", *extra)
+                self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, len(new) + 2))
+                self.assertEqual(self.calls("--no-wait"), 2 + len(new) + (2 if forced else 0))
+                rows = ingest.read_jsonl(Path(self.run_dir, "state.jsonl"))
+                stored = {r["chunk"] for r in rows if r.get("write_id") in earlier_ids and r["status"] == "completed"}
+                self.assertEqual(stored, {row["id"] for row in old})
+                code, report = self.write("--all")
+                self.assertEqual((code, report["instances"][INSTANCE]["already_written"]), (0, len(new) + 2))
+                self.assertEqual(self.calls("--no-wait"), 2 + len(new) + (2 if forced else 0))
+                self.tearDown()
+
+    def test_a_write_that_may_have_landed_under_an_id_a_later_prepare_replaced_holds_until_a_check(self) -> None:
+        # One that cannot be followed, sent with no id back, holds every chunk of its page as unknown: --mark-stored on
+        # a chunk of the page records each such earlier write of the page as stored, under its own id, and
+        # --resend-unknown sends the page's chunks at once. `status` counts the page the same way, and once either has
+        # settled it, a later write sends nothing more.
+        for then in ("--mark-stored", "--resend-unknown"):
+            with self.subTest(then=then):
+                self.setUp()
+                old, new = self.upgraded_beta("sending")
+                beta = ",".join(row["id"] for row in new)
+                _, report = self.write("--chunks", beta)
+                self.assertEqual((report["instances"][INSTANCE]["unknown"], self.calls("--no-wait")), (len(new), 0))
+                self.assertIn("prepare", report["unknown"][0]["error"])
+                _, status = run_main(["status", "--run", self.run_dir])
+                self.assertEqual(status["instances"][INSTANCE]["unknown"], len(new))
+                if then == "--mark-stored":
+                    code, marked = run_main(["write", "--run", self.run_dir, "--instance", INSTANCE, "--chunks",
+                                             new[0]["id"], "--mark-stored"])
+                    self.assertEqual((code, len(marked["marked_stored"])), (0, 1))
+                    rows = ingest.read_jsonl(Path(self.run_dir, "state.jsonl"))
+                    self.assertEqual({r["chunk"] for r in rows if r["status"] == "completed"},
+                                     {row["id"] for row in old})
+                    code, report = self.write("--chunks", beta)
+                else:
+                    code, report = self.write("--chunks", beta, "--resend-unknown")
+                self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, len(new)))
+                self.assertEqual(self.calls("--no-wait"), len(new))
+                code, report = self.write("--chunks", beta)
+                self.assertEqual((code, report["instances"][INSTANCE]["already_written"]), (0, len(new)))
+                self.assertEqual(self.calls("--no-wait"), len(new))
+                _, status = run_main(["status", "--run", self.run_dir])
+                self.assertEqual(status["instances"][INSTANCE]["unknown"], 0)
+                self.tearDown()
+
     def test_a_new_text_resent_past_an_earlier_unknown_write_and_refused_reads_as_refused(self) -> None:
         # Once --resend-unknown has sent the new text past an earlier text's unknown write, the new text's own outcome
         # decides: refused, it reads as refused, and --resend-refused sends it again.
@@ -2012,12 +2209,23 @@ class WriteLoopTests(unittest.TestCase):
     def test_a_resend_that_failed_before_sending_in_any_way_leaves_an_earlier_text_s_unknown_hold(self) -> None:
         # Any failure logged before the chunk was logged as sending sent nothing: a chunk too long for the Windows
         # command line, refused before it is sent, and an error the write raised first, which the write loop logs as a
-        # failure. Neither releases an earlier text's unknown hold, so no later plain write sends the new text beside a
-        # write that may still land.
+        # failure. An xmemcli process that could not be started sent nothing either, though the chunk was logged as
+        # sending just before. None releases an earlier text's unknown hold, so no later plain write sends the new text
+        # beside a write that may still land.
         too_long = (None, "too long for the Windows command line; shorten that section in the source")
+        start = ingest.subprocess.run
+
+        def not_started(command: list[str], *args: Any, **kwargs: Any) -> Any:
+            if "--no-wait" in command:
+                raise PermissionError(13, "Permission denied")
+            return start(command, *args, **kwargs)
+
         shapes = {
             "too long for Windows": mock.patch.object(ingest.Writer, "submit", return_value=too_long),
             "an error raised first": mock.patch.object(ingest.Writer, "perform", side_effect=RuntimeError("broken")),
+            "an xmemcli that could not be started": mock.patch.object(
+                ingest.subprocess, "run", side_effect=not_started
+            ),
         }
         for shape, patched in shapes.items():
             with self.subTest(shape):
@@ -2577,6 +2785,37 @@ class WriteLoopTests(unittest.TestCase):
         self.assertEqual(prepared["pages_sharing_a_source"], 1)
         code, report = self.write("--all")
         self.assertEqual((code, report["instances"][INSTANCE]["held_shared_source"]), (1, 1))
+
+    def test_a_source_an_older_log_names_by_its_chunk_alone_still_collides_after_it_leaves_the_pages(self) -> None:
+        # An older version logged each write by its chunk id, with no URL. Such a write may have stored records under
+        # its page's source all the same: its page is found from the chunk id wherever the run still records it, and
+        # while any such write stays unresolved, every page discovered, in scope or not, is compared. Two pages never
+        # written that share a source, one of them left out, tell the ways apart: only that last comparison counts them.
+        stages = ("through the run's chunk pages", "through the manifest the upgrade replaces", "with neither left")
+        for stage in stages:
+            with self.subTest(stage):
+                self.setUp()
+                self.add_url_pages(("https://d.example/API", "# Rate limits\n\n## Limits\n\nThe limit is 5.\n"))
+                run_main(["prepare", "--run", self.run_dir])
+                self.assertEqual(self.write("--all")[0], 0)
+                if stage != "through the manifest the upgrade replaces":
+                    # A later prepare left the page out: the manifest names its chunk no more.
+                    run_main(["prepare", "--run", self.run_dir, "--exclude", "=https://d.example/API"])
+                state = Path(self.run_dir, "state.jsonl")
+                rows = ingest.read_jsonl(state)
+                ingest.write_jsonl(state, [{k: v for k, v in row.items() if k != "url"} for row in rows])
+                if stage != "through the run's chunk pages":
+                    Path(self.run_dir, "chunk_pages.json").unlink(missing_ok=True)
+                self.add_url_pages(("https://d.example/api", "# Rate limits\n\n## Limits\n\nThe limit is 9.\n"),
+                                   ("https://e.example/Notes", "# Notes\n\nText.\n"),
+                                   ("https://e.example/notes", "# Notes\n\nOther text.\n"))
+                _, prepared = run_main(["prepare", "--run", self.run_dir, "--exclude", "=https://d.example/API",
+                                        "--exclude", "=https://e.example/Notes"])
+                held = 2 if stage == "with neither left" else 1
+                self.assertEqual(prepared["pages_sharing_a_source"], held)
+                code, report = self.write("--all")
+                self.assertEqual((code, report["instances"][INSTANCE]["held_shared_source"]), (1, held))
+                self.tearDown()
 
     def test_a_source_whose_writes_were_all_refused_does_not_collide_after_it_leaves_the_pages(self) -> None:
         # A refused write stored nothing, though its log once said it was being sent and queued: each attempt counts by
