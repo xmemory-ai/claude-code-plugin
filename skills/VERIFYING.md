@@ -162,8 +162,11 @@ delete).
    combination, or the page and the section's full heading path as the chunk names it, with the
    value that tells things apart where a section introduces several, and where two sections share
    one full heading path, when no single value is: `prepare` reports such pages under
-   `pages_repeating_a_heading_path`, and if any is listed, check that every type keyed on its
-   section has such a value). No relation declares
+   `pages_repeating_a_heading_path`, every one in `repeated_paths_file`, and if any is listed,
+   check that every type keyed on its section has such a value). Where `prepare` lists pages whose
+   sources xmemory may read as one (`shared_sources_file`), check that every type keyed on the
+   source keeps those pages apart on a value its records state, or leaves such records out, since
+   their heading paths may each be unique while their sources match. No relation declares
    `fields` of its own: a value that belongs to one link sits on an object connected to both
    things.
 5. **Gate 1.** Nothing is created before the user approves "create and pilot".
