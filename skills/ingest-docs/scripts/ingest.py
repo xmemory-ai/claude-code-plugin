@@ -2524,10 +2524,18 @@ class Writer:
                     return Outcome(task, "refused", write_id, error, rejection=task.rejection,
                                    held_fresh=held if resend else "")
             elif state == "not_found":
-                if not self.force or held:
-                    # A write's status can be looked up for a limited time, so one sent long ago
-                    # whose status is gone has most likely landed. Sending it again would be a
-                    # second copy; --force sends it anyway.
+                # A write's status can be looked up for a limited time, so one sent long ago whose status is gone has
+                # most likely landed. Sending it again would be a second copy; --force sends it anyway. Either way its
+                # end is logged under the text it sent, so no later decision reads it as still in flight.
+                if self.force and not held:
+                    error = (
+                        "this write of an earlier text of the chunk is too old to look up; it most likely landed, "
+                        "and --force sends the new text"
+                        if task.follows_earlier
+                        else "this write is too old to look up; it most likely landed, and --force sends it again"
+                    )
+                    self.log(task, "unknown", write_id, error)
+                else:
                     error = (
                         "this write of an earlier text of the chunk is too old to look up; it most likely landed "
                         "(check whether it is stored: if it is, --mark-stored records it and the next write sends "
