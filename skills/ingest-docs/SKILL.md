@@ -547,7 +547,8 @@ the Console shows what the run used.
   below.
 - **`failed`** — list the chunk ids and errors; the same command retries them. A write that keeps
   failing with the same error needs a look at that one chunk. One whose file no longer matches the
-  manifest, as after a `prepare` that failed partway, is sent once `prepare` runs again.
+  manifest, as after a `prepare` that stopped before it finished, is not sent; once `prepare` runs
+  again, it is written or held like any other chunk.
 - **`refused`** — nothing of that write was stored: a record extracted from the chunk leaves out a
   key part, is a new record without a required field that has no default, or would clear a
   required field (an update that leaves a required field out keeps the stored value). The report
