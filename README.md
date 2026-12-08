@@ -322,7 +322,7 @@ without it.
 | `admin_list_clusters`, `admin_get_cluster` | Cluster observability. |
 | `admin_generate_schema` | LLM: generate a fresh schema from a description. |
 | `admin_enhance_schema` | LLM: improve an existing schema. |
-| `admin_validate_yaml_schema`, `admin_convert_json_schema` | Validate an XMD schema; convert a JSON Schema to XMD. |
+| `admin_validate_yaml_schema` | Validate an XMD schema. |
 | `admin_get_setup_instructions` | How to connect an instance on an agent surface. |
 | `admin_list_instance_memberships`, `admin_edit_instance_memberships` | List and edit which clusters an instance belongs to. |
 | `admin_list_api_keys`, `admin_get_api_key` | Inspect your API keys' metadata and role assignments; never a secret. |
