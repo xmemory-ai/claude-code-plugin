@@ -213,7 +213,9 @@ Report pages loaded, pages that failed (and why — a JavaScript-rendered or sig
 be fetched), the chunk count and sizes. On Windows, a chunk listed under `too_long_for_windows`
 cannot be passed to the CLI: shorten that section in the source before writing. Report
 `pages_repeating_a_heading_path` too, with a few of its `repeated_heading_paths`: the pages that use
-one heading path for more than one section, which the keys below must allow for, and
+one heading path for more than one section, which the keys below must allow for (the report shows
+20; the file `repeated_paths_file` lists every such page with every such path, and a write passing
+`--repeated-paths-keyed` sends them all, so check them all), and
 `pages_sharing_a_source` with its `shared_sources`: pages whose `Source:` lines xmemory may read
 as one ([Keys](#keys-settle-them-in-the-pilot)); the report shows 20 of them, and the file
 `shared_sources_file` lists every one with every page. Leave `--max-chars` alone unless the pilot gives
@@ -570,7 +572,8 @@ the Console shows what the run used.
   20 under `held_repeated_path`, with `held_repeated_path_count` and what to do in
   `held_repeated_path_next`. Key every type keyed on its section on a value its records state as
   well ([Keys](#keys-settle-them-in-the-pilot); check the change with `xmemcli schema dry-run`),
-  then write again with `--repeated-paths-keyed`. Nothing is remembered: it releases them for
+  checking every page and path `repeated_paths_file` lists, then write again with
+  `--repeated-paths-keyed`. Nothing is remembered: it releases them for
   that write alone, and a later `write` without it holds them again. `status` counts them.
 - **`held_shared_source`** — a chunk comes from a page whose `Source:` line xmemory may read as
   another page's (`shared_sources` in `prepare`), and the write was not told the keys keep such
@@ -645,8 +648,9 @@ the type that should hold it.
   `xmemcli --json --instance-id <id> write --mutations-file <file>`. To remove one record, run
   `xmemcli --json --instance-id <id> write --delete '<Type>:<key field>=<value>'` (a composite
   key as `'<Type>:<field>=<value>,<field>=<value>'`; a value with a comma in it needs a `delete`
-  entry, `{"key": {...}}`, in a mutations file instead); a record of an unkeyed type is named by
-  its id instead, `'<Type>:<xuid>'`. Always pass `--instance-id`.
+  entry, `{"key": {...}}`, in a mutations file instead); a record of a type without a key is
+  named by the values it holds, a `delete` entry `{"match": {"<field>": "<value>"}}` in a
+  mutations file. Always pass `--instance-id`.
   Show the exact change and get the user's approval first, and fix the description that led to
   it, so a later rewrite does not bring it back.
 

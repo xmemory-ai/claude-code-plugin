@@ -29,6 +29,7 @@ import tempfile
 import textwrap
 import unicodedata
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -777,6 +778,25 @@ class ChunkingTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(prepared["pages_repeating_a_heading_path"], 1)
             self.assertEqual([row["paths"] for row in prepared["repeated_heading_paths"]], [["A > Limits"]])
+
+    def test_every_page_repeating_a_heading_path_is_listed_in_a_run_file_the_report_names(self) -> None:
+        # A write passing --repeated-paths-keyed sends every page that repeats a heading path, so all can be checked:
+        # the report shows 20 pages and 10 paths each, and `repeated_paths_file` lists every page with every path.
+        with tempfile.TemporaryDirectory() as tmp:
+            docs = Path(tmp, "docs")
+            docs.mkdir()
+            for n in range(21):
+                sections = "".join(f"## Part {k}\n\nx\n\n## Part {k}\n\ny\n\n" for k in range(12))
+                (docs / f"p{n:02d}.md").write_text(f"# Page {n}\n\n{sections}")
+            run_dir = os.path.join(tmp, "run")
+            run_main(["discover", str(docs), "--run", run_dir])
+            code, prepared = run_main(["prepare", "--run", run_dir])
+            self.assertEqual((code, prepared["pages_repeating_a_heading_path"]), (0, 21))
+            self.assertEqual(len(prepared["repeated_heading_paths"]), 20)
+            self.assertEqual({len(row["paths"]) for row in prepared["repeated_heading_paths"]}, {10})
+            listed = json.loads(Path(prepared["repeated_paths_file"]).read_text(encoding="utf-8"))
+            self.assertEqual(len(listed), 21)
+            self.assertEqual({len(row["paths"]) for row in listed}, {12})
 
     def test_pages_whose_sources_xmemory_reads_as_one_are_held_and_reported(self) -> None:
         # `/API` and `/api` are two pages, but a key on `[source_url, section]` reads their `Source:` lines alike, so
@@ -1831,6 +1851,86 @@ class WriteLoopTests(unittest.TestCase):
         code, report = self.write("--chunks", new["id"], "--resend-refused")
         self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
         self.assertEqual(self.calls("--no-wait"), 2)
+
+    def beta_as(self, seats: int) -> dict[str, Any]:
+        """The beta page's chunk once its page says it allows `seats` seats, prepared."""
+        (self.docs / "beta.md").write_text(page("Beta", {"Usage": f"Beta allows {seats} seats. " * 5}))
+        run_main(["prepare", "--run", self.run_dir])
+        [chunk] = [r for r in ingest.read_jsonl(Path(self.run_dir, "manifest.jsonl")) if "beta" in r["url"]]
+        return chunk
+
+    def test_a_text_s_standing_refusal_still_holds_after_a_followed_write_of_another_text_ends(self) -> None:
+        # The chunk's v1 is refused, v2 is queued, then the page goes back to v1's very words: the next write follows
+        # v2 to its own refusal and then decides v1 as any write does, so v1's refusal still stands and it is not sent
+        # again until --resend-refused.
+        v1 = self.beta_as(10)
+        self.mode("refused")
+        self.write("--chunks", v1["id"])
+        self.beta_as(20)
+        self.mode("pending")
+        self.write("--chunks", v1["id"], "--status-timeout", "1")
+        self.assertEqual(self.beta_as(10)["hash"], v1["hash"])
+        self.mode("refused")
+        code, report = self.write("--chunks", v1["id"], "--status-timeout", "1")
+        self.assertEqual((code, report["instances"][INSTANCE]["refused"]), (1, 1))
+        self.assertEqual(self.calls("--no-wait"), 2)
+        self.mode("ok")
+        code, report = self.write("--chunks", v1["id"], "--resend-refused")
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
+        self.assertEqual(self.calls("--no-wait"), 3)
+
+    def test_a_resend_that_never_reached_sending_leaves_an_earlier_text_s_unknown_hold(self) -> None:
+        # An earlier text's write left with no id holds the chunk as unknown; a --resend-unknown whose chunk file cannot
+        # be read sends nothing (a local failure, `preflight`), so the hold stands: no later plain write sends the new
+        # text beside the write that may still land.
+        v1 = self.beta_as(10)
+        state = Path(self.run_dir, "state.jsonl")
+        ingest.append_log(state, [{"at": "then", "instance": INSTANCE, "chunk": v1["id"], "hash": v1["hash"],
+                                   "url": v1["url"], "status": "sending"}])
+        v2 = self.beta_as(20)
+        chunk_file = Path(self.run_dir, v2["file"])
+        kept = chunk_file.read_text(encoding="utf-8")
+        chunk_file.unlink()
+        self.write("--chunks", v2["id"], "--resend-unknown")
+        self.assertEqual(ingest.read_jsonl(state)[-1].get("preflight"), True)
+        self.assertEqual(self.calls("--no-wait"), 0)
+        _, status = run_main(["status", "--run", self.run_dir])
+        mine = status["instances"][INSTANCE]
+        self.assertEqual((mine["unknown"], mine.get("failed", 0)), (1, 0))
+        chunk_file.write_text(kept, encoding="utf-8")
+        code, report = self.write("--chunks", v2["id"])
+        self.assertEqual(report["instances"][INSTANCE]["unknown"], 1)
+        self.assertEqual(self.calls("--no-wait"), 0)
+
+    def test_a_resend_that_failed_before_sending_in_any_way_leaves_an_earlier_text_s_unknown_hold(self) -> None:
+        # Any failure logged before the chunk was logged as sending sent nothing: a chunk too long for the Windows
+        # command line, refused before it is sent, and an error the write raised first, which the write loop logs as a
+        # failure. Neither releases an earlier text's unknown hold, so no later plain write sends the new text beside a
+        # write that may still land.
+        too_long = (None, "too long for the Windows command line; shorten that section in the source")
+        shapes = {
+            "too long for Windows": mock.patch.object(ingest.Writer, "submit", return_value=too_long),
+            "an error raised first": mock.patch.object(ingest.Writer, "perform", side_effect=RuntimeError("broken")),
+        }
+        for shape, patched in shapes.items():
+            with self.subTest(shape):
+                self.setUp()
+                v1 = self.beta_as(10)
+                state = Path(self.run_dir, "state.jsonl")
+                ingest.append_log(state, [{"at": "then", "instance": INSTANCE, "chunk": v1["id"], "hash": v1["hash"],
+                                           "url": v1["url"], "status": "sending"}])
+                v2 = self.beta_as(20)
+                with patched:
+                    self.write("--chunks", v2["id"], "--resend-unknown")
+                last = ingest.read_jsonl(state)[-1]
+                self.assertEqual((last["status"], last.get("preflight")), ("failed", True))
+                _, status = run_main(["status", "--run", self.run_dir])
+                mine = status["instances"][INSTANCE]
+                self.assertEqual((mine["unknown"], mine.get("failed", 0)), (1, 0))
+                _, report = self.write("--chunks", v2["id"])
+                self.assertEqual(report["instances"][INSTANCE]["unknown"], 1)
+                self.assertEqual(self.calls("--no-wait"), 0)
+                self.tearDown()
 
     def test_a_followed_earlier_text_s_write_too_old_to_look_up_says_what_each_check_does(self) -> None:
         # A followed write of an earlier text whose status is gone is logged unknown under the text it sent, and its

@@ -86,7 +86,8 @@ REPEATED_PATH_NEXT = (
     "these chunks hold a heading path their page uses for more than one section, which a key on its section cannot "
     "tell apart: written as they are, those sections' records would share one key. Key every type keyed on its "
     "section on a value its records state as well, such as the thing's name, marked required (check the change "
-    "with `xmemcli schema dry-run` first), then pass --repeated-paths-keyed on the write that sends them. Nothing is "
+    "with `xmemcli schema dry-run` first), checking every page and path prepare's repeated_paths_file lists, then "
+    "pass --repeated-paths-keyed on the write that sends them. Nothing is "
     "remembered: it releases them for that write alone, so pass it on a later write only while the instance's keys "
     "still allow for repeated paths"
 )
@@ -188,6 +189,8 @@ class Run:
         self.instance_log = self.root / "instances.jsonl"
         # Every collision of sources `prepare` found, each with every page: its report shows the first 20.
         self.shared_sources = self.root / "shared_sources.json"
+        # Every page `prepare` found repeating a heading path, each with every such path: its report shows the first 20.
+        self.repeated_paths = self.root / "repeated_paths.json"
         self.pilot_dir = self.root / "pilot"
         self.answers = self.root / "answers.jsonl"
 
@@ -1915,6 +1918,8 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
     used_ids: set[str] = set()
     too_long: list[str] = []
     repeated_pages: list[dict[str, Any]] = []
+    # Every page and every path, for `repeated_paths_file`: what a write passing --repeated-paths-keyed sends.
+    repeated_in_full: list[dict[str, Any]] = []
     empty_pages = 0
     for page in scoped:
         if page["key"] not in bodies:
@@ -1925,6 +1930,7 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
         title = title or html_title or fallback_title(page["url"])
         if repeats:
             repeated_pages.append({"url": page["url"], "paths": repeats[:10], "more_paths": max(0, len(repeats) - 10)})
+            repeated_in_full.append({"url": page["url"], "paths": repeats})
         if not sections:
             empty_pages += 1
             continue
@@ -1977,6 +1983,7 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
         if source_key(row["url"]) in shared:
             row["shared_source"] = True
     run.shared_sources.write_text(json.dumps(list(shared.values()), ensure_ascii=False, indent=1) + "\n")
+    run.repeated_paths.write_text(json.dumps(repeated_in_full, ensure_ascii=False, indent=1) + "\n")
     for stale in run.chunk_dir.glob("*.md"):
         if stale.stem not in used_ids:
             stale.unlink()
@@ -2004,6 +2011,8 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
         # records state there (SKILL.md, "Keys: settle them in the pilot").
         "pages_repeating_a_heading_path": len(repeated_pages),
         "repeated_heading_paths": repeated_pages[:20],
+        # Every such page with every such path, which a write passing --repeated-paths-keyed sends: check them all.
+        "repeated_paths_file": str(run.repeated_paths),
         # Pages here whose `Source:` lines xmemory may read as another listed source's (`source_key`): held until
         # --shared-sources-keyed (SKILL.md, Keys); the groups name every such source, earlier ones included, and the
         # file lists every group with every page.
@@ -2261,6 +2270,8 @@ class Task:
     # A write followed by its id whose chunk is held, the hold's report bucket (held_repeated_path or
     # held_shared_source): no fresh copy of it is sent.
     fresh_held: str = ""
+    # Set once this run logs the chunk's `sending` row: a failure logged before it sent nothing (`preflight`).
+    sent: bool = False
     # The followed write is of an earlier text of the chunk: `chunk` carries that text's hash, so its outcome is logged
     # under the text it sent, never the current one, and `current` is the chunk as the manifest has it now, which is
     # sent once the followed write has ended.
@@ -2287,6 +2298,12 @@ class Writer:
         self.cli = cli
         self.sync = args.sync
         self.force = args.force
+        # The run's acknowledgements, for the decision on a chunk's current text once a followed write of an earlier
+        # text has ended (`Writer.decide_after_follow`).
+        self.resend_refused = args.resend_refused
+        self.resend_unknown = args.resend_unknown
+        self.repeats_keyed = args.repeated_paths_keyed
+        self.shared_keyed = args.shared_sources_keyed
         self.status_timeout = args.status_timeout
         self.stop = threading.Event()
         self.stop_reason = ""
@@ -2306,7 +2323,11 @@ class Writer:
             "url": task.chunk.get("url", ""),
             "status": status,
         }
-        if preflight:
+        if status == "sending":
+            task.sent = True
+        # A failure with no write id before this run logged the chunk as sending, as a chunk too long for the Windows
+        # command line or an error the write raised first, sent nothing: an earlier text's unknown hold stands past it.
+        if preflight or (status == "failed" and not write_id and not task.sent):
             row["preflight"] = True
         if write_id:
             row["write_id"] = write_id
@@ -2316,6 +2337,32 @@ class Writer:
             row["rejection"] = rejection
         with self.lock:
             append_log(self.run.state, [row])
+
+    def decide_after_follow(self, task: Task) -> Outcome | None:
+        """The current text's decision once a followed write of an earlier text has ended and its outcome is logged, as
+        a write that names the chunk decides it (`WriteLog.state`, `next_step`): None to send it, or the outcome that
+        reports why it is not sent, such as a refusal of this very text that still stands (until --resend-refused or
+        --force) or a write of it already landed."""
+        chunk = task.chunk
+        with self.lock:
+            state = WriteLog(self.run).state(task.instance, chunk["id"], chunk["hash"])
+        step = next_step(
+            state, bool(chunk.get("repeated")), self.repeats_keyed, force=self.force,
+            resend_refused=self.resend_refused, resend_unknown=self.resend_unknown,
+            shared_held=bool(chunk.get("shared_source")) and not self.shared_keyed,
+        )
+        row = state.attempt.row if state.attempt is not None else {}
+        if step == "send" or step in ("hold_repeated", "hold_shared"):
+            return None
+        if step == "skip":
+            return Outcome(task, "already_written", row.get("write_id"))
+        if step == "hold_refused":
+            error = row.get("error") or REFUSED
+            return Outcome(task, "refused", row.get("write_id"), error, rejection=row.get("rejection"))
+        if step == "follow":
+            return Outcome(task, "pending", row.get("write_id"), "a write of this text is still in flight")
+        reason = row.get("error") or f"{MAY_HAVE_LANDED}: the run stopped while this write was being sent"
+        return Outcome(task, "unknown", row.get("write_id"), reason)
 
     def halt(self, reason: str) -> None:
         with self.lock:
@@ -2484,8 +2531,11 @@ class Writer:
                     return Outcome(task, "failed", write_id, error, held_fresh=held)
         if task.current is not None:
             # The followed write of an earlier text has ended: what is sent now is the current text, as the manifest
-            # has it.
+            # has it, decided as any write decides it once that outcome is logged.
             task.chunk = dict(task.current)
+            settled = self.decide_after_follow(task)
+            if settled is not None:
+                return settled
         # The text sent is what the log records, so a chunk rewritten mid-run is not mistaken for sent.
         try:
             text = (self.run.root / task.chunk["file"]).read_text(encoding="utf-8")
@@ -2885,8 +2935,14 @@ class WriteLog:
         # One that may still land and cannot be followed, sent with no id back (a run stopped after sending it) or
         # unknown since: the chunk waits on a check as one of its own text would (`unknown`), so no second write goes
         # out beside it; --mark-stored then records that attempt, of its own text, as stored. Once this text was sent
-        # after it (--resend-unknown), this text's own outcome decides, below.
-        if held is not None and held.status != "completed" and not (mine and tried.index(mine[-1]) > tried.index(held)):
+        # after it (--resend-unknown), this text's own outcome decides, below; an attempt that never reached sending (a
+        # local read failure, `preflight`) sent nothing, and leaves the hold as it was.
+        sent_mine = [a for a in mine if not a.row.get("preflight")]
+        if (
+            held is not None
+            and held.status != "completed"
+            and not (sent_mine and tried.index(sent_mine[-1]) > tried.index(held))
+        ):
             return ChunkState("unknown", held)
         news = [a for a in mine if a.status != "failed"]
         if news and news[-1].status == "refused":
@@ -3136,7 +3192,7 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
         counts[task.instance]["not_attempted"] += 1
     for outcome in outcomes:
         bucket = counts[outcome.task.instance]
-        reported = ("completed", "failed", "refused", "pending", "unknown")
+        reported = ("completed", "failed", "refused", "pending", "unknown", "already_written")
         key = outcome.status if outcome.status in reported else "not_attempted"
         bucket[key] += 1
         # A followed write's fresh copy a hold kept back is reported beside that write's own outcome.
