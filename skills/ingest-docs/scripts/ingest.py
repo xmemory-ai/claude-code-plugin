@@ -1783,7 +1783,8 @@ def chunk_page(
     markdown: str, title_hint: str, max_chars: int, repeated: list[str] | None = None
 ) -> tuple[str, list[Chunk]]:
     """Return the page title and its chunks. The heading paths the page repeats (`assign_paths`) are added to
-    ``repeated`` when one is given."""
+    ``repeated`` when one is given: a section's path whole, so two sharing a long breadcrumb stay apart, and a path
+    only the page's text quotes, which may run on, cut as a report shows it (`shown_path`)."""
     text, front_title = normalise(markdown)
     blocks = parse_blocks(text)
     # A page with one H1 is titled by it, and one with several by the title it is given, its front matter's, or its
@@ -1798,6 +1799,10 @@ def chunk_page(
         return title, []
     repeats = assign_paths(blocks)
     repeated_keys = {match_key(path) for path in repeats}
+    section_keys = {match_key(path_of(b)) for b in blocks if b.kind == "heading"}
+
+    def listed(path: str) -> str:
+        return path if match_key(path) in section_keys else shown_path(path)
 
     def holds_repeat(held: list[Block]) -> bool:
         # Read per piece: a chunk is held for a quoted path line only when one of its own pieces holds that line.
@@ -1805,7 +1810,7 @@ def chunk_page(
 
     if blocks_length(blocks) <= max_chars:
         if repeated is not None:
-            repeated.extend(shown_path(path) for path in repeats)
+            repeated.extend(listed(path) for path in repeats)
         return title, [Chunk("", join_blocks(blocks), holds_repeat(blocks))]
     chunks = []
     for group in pack_units(page_units(blocks, max_chars), max_chars):
@@ -1827,7 +1832,7 @@ def chunk_page(
             body = f"{opening}\n\n{body}"
         chunks.append(Chunk(section_label(group), body, holds_repeat(held)))
     if repeated is not None:
-        repeated.extend(shown_path(path) for path in repeats)
+        repeated.extend(listed(path) for path in repeats)
     return title, chunks
 
 
@@ -1931,7 +1936,13 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
         title, sections = chunk_page(markdown, page.get("title") or html_title, max_chars, repeated=repeats)
         title = title or html_title or fallback_title(page["url"])
         if repeats:
-            repeated_pages.append({"url": page["url"], "paths": repeats[:10], "more_paths": max(0, len(repeats) - 10)})
+            # The report shows each path shortened; the run file keeps a section's whole, so two that share a long
+            # breadcrumb can still be told apart.
+            repeated_pages.append({
+                "url": page["url"],
+                "paths": [shown_path(path) for path in repeats[:10]],
+                "more_paths": max(0, len(repeats) - 10),
+            })
             repeated_in_full.append({"url": page["url"], "paths": repeats})
         if not sections:
             empty_pages += 1

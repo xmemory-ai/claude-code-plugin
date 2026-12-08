@@ -798,6 +798,26 @@ class ChunkingTests(unittest.TestCase):
             self.assertEqual(len(listed), 21)
             self.assertEqual({len(row["paths"]) for row in listed}, {12})
 
+    def test_long_repeated_paths_are_listed_whole_in_the_run_file_and_shortened_in_the_report(self) -> None:
+        # Two repeated paths sharing a breadcrumb past the report's cut read alike once shortened: the run file keeps
+        # each path whole, so the sections it lists can be told apart, while the report's preview stays short.
+        shared = " ".join(["Platform"] + ["notes"] * 35)
+        leaves = "".join(f"### {leaf}\n\na\n\n### {leaf}\n\nb\n\n" for leaf in ("Mobile", "Desktop"))
+        with tempfile.TemporaryDirectory() as tmp:
+            docs = Path(tmp, "docs")
+            docs.mkdir()
+            (docs / "guide.md").write_text(f"# Guide\n\n## {shared}\n\n{leaves}")
+            run_dir = os.path.join(tmp, "run")
+            run_main(["discover", str(docs), "--run", run_dir])
+            code, prepared = run_main(["prepare", "--run", run_dir])
+            self.assertEqual((code, prepared["pages_repeating_a_heading_path"]), (0, 1))
+            [listed] = json.loads(Path(prepared["repeated_paths_file"]).read_text(encoding="utf-8"))
+            self.assertCountEqual(listed["paths"], [f"Guide > {shared} > Mobile", f"Guide > {shared} > Desktop"])
+            [shown] = prepared["repeated_heading_paths"]
+            self.assertEqual(len(shown["paths"]), 2)
+            for path in shown["paths"]:
+                self.assertTrue(path.endswith("...") and len(path) <= ingest.QUOTED_PATH_SHOWN + 3, path)
+
     def test_pages_whose_sources_xmemory_reads_as_one_are_held_and_reported(self) -> None:
         # `/API` and `/api` are two pages, but a key on `[source_url, section]` reads their `Source:` lines alike, so
         # each page's `Limits` would take the other's key: both pages are held as a repeated path is, and `prepare`
