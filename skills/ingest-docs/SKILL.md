@@ -130,7 +130,8 @@ organisation has no default API role yet, xmemory sets it. Meanwhile, sign in wi
 page.
 
 Then check `uv --version`. When `uv` is missing, ask to install it — `xmemcli` is usually
-installed with it — or, for sources that are all Markdown, use `python3` 3.9 or newer.
+installed with it — or, for sources that are all Markdown, use `python3` 3.9 or newer with
+`markdown-it-py` installed for it.
 
 ## 2. Inputs
 
