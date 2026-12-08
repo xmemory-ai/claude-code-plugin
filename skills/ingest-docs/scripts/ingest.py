@@ -71,6 +71,8 @@ WINDOWS_ARG_LIMIT = 30000
 MAY_HAVE_LANDED = "it may have landed - check whether it is stored, then --mark-stored or --resend-unknown"
 # How a refused write's error starts on its way out of `submit`; the rest is the server's message.
 REFUSED = "refused: "
+# How a chunk whose file no longer holds the text its manifest row describes is reported: it is not sent.
+CHUNK_CHANGED = "the chunk's file no longer matches the manifest, so nothing was sent"
 # What to do about a refused chunk; the report carries it when there is one.
 REFUSED_NEXT = (
     "nothing of a refused chunk was stored. For each record its refusal names: if the chunk's text states the "
@@ -2536,7 +2538,6 @@ class Writer:
             settled = self.decide_after_follow(task)
             if settled is not None:
                 return settled
-        # The text sent is what the log records, so a chunk rewritten mid-run is not mistaken for sent.
         try:
             text = (self.run.root / task.chunk["file"]).read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
@@ -2544,7 +2545,13 @@ class Writer:
             error = f"could not read the chunk: {exc}"
             self.log(task, "failed", error=error, preflight=True)
             return Outcome(task, "failed", error=error)
-        task.chunk = dict(task.chunk, hash=content_hash(text))
+        if content_hash(text) != task.chunk["hash"]:
+            # Every hold was decided on the chunk's manifest row, so a file holding other text, as a refresh that
+            # rewrote it and then failed to publish its manifest leaves it, is sent by no write until a `prepare`
+            # publishes the manifest that describes it. Nothing was sent, as above.
+            error = f"{CHUNK_CHANGED}: run `prepare` again, then write"
+            self.log(task, "failed", error=error, preflight=True)
+            return Outcome(task, "failed", error=error)
         last_error = ""
         for round_ in range(2):
             result, error = self.submit(task, text)
