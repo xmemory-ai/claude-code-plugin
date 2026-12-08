@@ -133,6 +133,9 @@ if command == "write-status":
             3)
     if mode == "status_not_found":
         out({"write_id": write_id, "write_status": "not_found"})
+    # Only a write sent long ago (its id starts 11111111-) is too old to look up; a write sent now is found.
+    if mode == "old_status_not_found" and write_id.startswith("11111111-"):
+        out({"write_id": write_id, "write_status": "not_found"})
     if mode == "in_progress_status":
         polls = sum(1 for line in open(os.path.join(state, "calls.jsonl")) if "write-status" in json.loads(line))
         if polls <= 6:
@@ -1998,6 +2001,26 @@ class WriteLoopTests(unittest.TestCase):
         self.assertIn("--mark-stored records it and the next write sends the new text", last["error"])
         self.assertIn("--resend-unknown sends the new text", last["error"])
         self.assertEqual(self.calls("--no-wait"), 0)
+
+    def test_a_forced_write_sends_the_new_text_once_a_followed_earlier_write_is_too_old_to_look_up(self) -> None:
+        # Under --force a followed write of an earlier text whose status is gone is logged unknown under the text it
+        # sent, and the new text is then sent once: read as still queued, it would be followed on every run instead.
+        old, new = self.refreshed_beta()
+        expired = "11111111-1111-4111-8111-111111111111"
+        ingest.append_log(Path(self.run_dir, "state.jsonl"), [
+            {"at": "then", "instance": INSTANCE, "chunk": old["id"], "hash": old["hash"], "url": old["url"],
+             "status": "queued", "write_id": expired},
+        ])
+        self.mode("old_status_not_found")
+        code, report = self.write("--chunks", new["id"], "--status-timeout", "1", "--force")
+        self.assertEqual(self.calls("--no-wait"), 1)
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
+        self.assertEqual(report["instances"][INSTANCE]["pending"], 0)
+        rows = ingest.read_jsonl(Path(self.run_dir, "state.jsonl"))
+        ended = [r for r in rows if r.get("write_id") == expired][-1]
+        self.assertEqual((ended["status"], ended["hash"]), ("unknown", old["hash"]))
+        self.assertIn("--force sends the new text", ended["error"])
+        self.assertEqual((rows[-1]["status"], rows[-1]["hash"]), ("completed", new["hash"]))
 
     def test_a_write_in_flight_is_followed_whatever_came_before_it(self) -> None:
         # The newest write of a text decides where it stands: a resend still in flight after a refusal is followed by
