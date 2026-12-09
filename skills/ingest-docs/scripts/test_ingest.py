@@ -229,16 +229,16 @@ class ChunkingTests(unittest.TestCase):
         markdown = page("Workspace", {"Members": body, "Limits": body, "Billing": body})
         title, chunks = ingest.chunk_page(markdown, "", 2500)
         self.assertEqual(title, "Workspace")
-        self.assertEqual([label for label, _, _ in chunks],
+        self.assertEqual([label for label, _, *_ in chunks],
                          ["Workspace > Members", "Workspace > Limits", "Workspace > Billing"])
-        for _, text, _ in chunks:
+        for _, text, *_ in chunks:
             self.assertLessEqual(len(text), 2500)
 
     def test_subsections_split_when_a_section_is_too_large(self) -> None:
         body = "word " * 300
         markdown = "# Storage\n\n## Buckets\n\nintro\n\n### Create\n\n" + body + "\n\n### Delete\n\n" + body + "\n"
         _, chunks = ingest.chunk_page(markdown, "", 2000)
-        labels = [label for label, _, _ in chunks]
+        labels = [label for label, _, *_ in chunks]
         self.assertIn("Storage > Buckets > Create", labels[0])
         self.assertEqual(labels[-1], "Storage > Buckets > Delete")
 
@@ -246,26 +246,26 @@ class ChunkingTests(unittest.TestCase):
         markdown = page("FAQ", {f"Q{i}": "short answer " * 20 for i in range(10)})
         _, chunks = ingest.chunk_page(markdown, "", 1200)
         self.assertLess(len(chunks), 10)
-        self.assertTrue(all(len(text) <= 1200 for _, text, _ in chunks))
+        self.assertTrue(all(len(text) <= 1200 for _, text, *_ in chunks))
 
     def test_a_code_block_is_never_split_and_its_hash_lines_are_not_headings(self) -> None:
         code = "```bash\n" + "\n".join(f"# step {i}\necho {i}" for i in range(200)) + "\n```"
         markdown = "# CLI\n\n## Install\n\n" + "text " * 100 + "\n\n" + code + "\n\n## Next\n\nmore\n"
         _, chunks = ingest.chunk_page(markdown, "", 1500)
-        with_code = [text for _, text, _ in chunks if "```bash" in text]
+        with_code = [text for _, text, *_ in chunks if "```bash" in text]
         self.assertEqual(len(with_code), 1)
         self.assertIn("echo 199", with_code[0])
         self.assertTrue(with_code[0].rstrip().endswith("```"))
-        self.assertFalse(any("step" in label for label, _, _ in chunks))
+        self.assertFalse(any("step" in label for label, _, *_ in chunks))
 
     def test_a_large_table_splits_by_rows_and_repeats_its_header(self) -> None:
         rows = "\n".join(f"| item-{i} | {i} |" for i in range(300))
         markdown = "# Limits\n\n## Table\n\n| Item | Limit |\n| --- | --- |\n" + rows + "\n"
         _, chunks = ingest.chunk_page(markdown, "", 1500)
         self.assertGreater(len(chunks), 1)
-        for _, text, _ in chunks:
+        for _, text, *_ in chunks:
             self.assertIn("| Item | Limit |\n| --- | --- |", text)
-        joined = "\n".join(text for _, text, _ in chunks)
+        joined = "\n".join(text for _, text, *_ in chunks)
         self.assertIn("| item-0 | 0 |", joined)
         self.assertIn("| item-299 | 299 |", joined)
 
@@ -274,7 +274,7 @@ class ChunkingTests(unittest.TestCase):
         markdown = "# Limits\n\n## Table\n\nName | Limit\n--- | ---\n" + rows + "\n"
         _, chunks = ingest.chunk_page(markdown, "", 500)
         self.assertGreater(len(chunks), 1)
-        for _, text, _ in chunks:
+        for _, text, *_ in chunks:
             self.assertIn("Name | Limit\n--- | ---", text)
 
     def test_an_import_inside_a_nested_code_example_is_kept(self) -> None:
@@ -305,7 +305,7 @@ class ChunkingTests(unittest.TestCase):
         markdown = "# Install\n\n## API\n\n### Limits\n\n" + branch("Mobile", 5) + branch("Desktop", 9)
         title, chunks = ingest.chunk_page(markdown, "", 2000)
         found = {}
-        for label, body, _ in chunks:
+        for label, body, *_ in chunks:
             text = ingest.render_chunk(title, label, "https://docs.example/install", body)
             for limit in (5, 9):
                 if f"limit is {limit} per second" in text:
@@ -333,7 +333,7 @@ class ChunkingTests(unittest.TestCase):
 
         def key(markdown: str, marker: str, size: int) -> str:
             title, chunks = ingest.chunk_page(markdown, "", size)
-            for label, body, _ in chunks:
+            for label, body, *_ in chunks:
                 text = ingest.render_chunk(title, label, "https://docs.example/guide", body)
                 if marker in text:
                     return section_of(text, marker, title)
@@ -388,7 +388,7 @@ class ChunkingTests(unittest.TestCase):
         for size in (300, 600, 1500, 6000):
             title, chunks = ingest.chunk_page(markdown, "", size)
             seen = {}
-            for label, body, _ in chunks:
+            for label, body, *_ in chunks:
                 text = ingest.render_chunk(title, label, "https://docs.example/docs", body)
                 if "marker-intro" in text:
                     seen["intro"] = section_of(text, "marker-intro", title)
@@ -403,7 +403,7 @@ class ChunkingTests(unittest.TestCase):
                     self.assertEqual(seen[(p, e)], f"Docs > Part {p} > Examples", (size, p, e))
             path, note = re.escape(ingest.SECTION_PATH), re.escape(ingest.REPEATED_PATH_NOTE)
             marked = rf"{path}Docs > Part \d > Examples\n{note}"
-            for label, body, repeated in chunks:
+            for label, body, repeated, *_ in chunks:
                 headings = len(re.findall(r"^### Examples$", body, re.M))
                 self.assertEqual(len(re.findall(rf"^{marked}\n\n### Examples$", body, re.M)), headings, (size, label))
                 if headings:
@@ -414,7 +414,7 @@ class ChunkingTests(unittest.TestCase):
         for size in (300, 600, 1500, 6000):
             title, chunks = ingest.chunk_page(markdown, "", size)
             found = {}
-            for label, body, _ in chunks:
+            for label, body, *_ in chunks:
                 text = ingest.render_chunk(title, label, "https://docs.example/guide", body)
                 for marker in ("Intro limit is 3.", "Alpha limit is 5."):
                     if marker in text:
@@ -457,12 +457,12 @@ class ChunkingTests(unittest.TestCase):
             self.assertTrue(text.startswith(f"Page: {heading}\n"), text[:120])
             markdown = f"# Guide\n\n## {heading}\n\n{filler}\n\n{filler}\n\nThe limit is 9 per second.\n"
             title, chunks = ingest.chunk_page(markdown, "", 1500)
-            texts = [ingest.render_chunk(title, label, "https://docs.example/g", body) for label, body, _ in chunks]
+            texts = [ingest.render_chunk(title, label, "https://docs.example/g", body) for label, body, *_ in chunks]
             later = next(t for t in texts if "limit is 9" in t)
             self.assertNotIn(f"## {heading}", later)  # a later part: its key is the path line it opens with
             self.assertEqual(section_of(later, "The limit is 9", title), f"Guide > {heading}")
             # Every part's breadcrumb, the first's included, names the section in its own text.
-            labels = [label for label, _, _ in chunks]
+            labels = [label for label, _, *_ in chunks]
             self.assertTrue(all(label.startswith(f"Guide > {heading} (part ") for label in labels), labels)
 
     def test_source_heading_takes_off_an_anchor_a_pilcrow_and_invisible_marks_and_nothing_else(self) -> None:
@@ -1381,13 +1381,40 @@ class ChunkingTests(unittest.TestCase):
     def test_only_a_code_block_past_the_hard_limit_is_cut(self) -> None:
         code = "```\n" + "\n".join(f"line {i:05d} " + "x" * 40 for i in range(600)) + "\n```"
         _, chunks = ingest.chunk_page("# Big\n\n## Code\n\n" + code + "\n\n## After\n\nend\n", "", 1500)
-        pieces = [text for _, text, _ in chunks if "line 0" in text]
+        pieces = [text for _, text, *_ in chunks if "line 0" in text]
         self.assertGreater(len(pieces), 1)
         for text in pieces:
             self.assertLessEqual(len(text), 1500 * ingest.HARD_MAX_FACTOR + 100)
             # Each piece is code from its start, but for the headings above it and their path lines.
             code_at = re.sub(rf"^(?:(?:#+ |{re.escape(ingest.SECTION_PATH)})[^\n]*\n\n)*", "", text.lstrip())
             self.assertTrue(code_at.startswith("```"), text[:80])
+
+
+def nested_doc(inner: list[str]) -> str:
+    """A page whose one section holds ``inner`` inside an ordered list, inside a quote, inside a bullet, between two
+    runs of text that together pass 6000 characters."""
+    filler = " ".join(f"Sentence {n} explains the rule in plain words." for n in range(80))
+    lines = ["- Outer bullet", "  > 1. Ordered item", "  >"]
+    for line in [filler, "", *inner, "", filler]:
+        lines.append(f"  >    {line}" if line else "  >")
+    return "\n".join(["# Guide", "", "## Limits", "", *lines, ""])
+
+
+NESTED_INDENTED_CODE = ["    indented_line_one = 1", "        indented_line_two = 2"]
+NESTED_TABLE = ["| Plan | Limit |", "| --- | --- |", "| Basic | 10 |", "| Team | 50 |"]
+
+
+class SizeCutTests(unittest.TestCase):
+    def test_a_size_cut_that_changes_what_the_parser_reads_holds_every_part_of_its_section(self) -> None:
+        # A list or a quote too long for one chunk is cut around the code and tables it holds. Each part is read back
+        # as it is sent: when the parser reads other table rows or code in the parts than in the section, as for
+        # indented code inside an ordered list inside a quote inside a bullet, every part of the section is held rather
+        # than sent changed; a cut that leaves them as they were holds none.
+        for inner, held in ((NESTED_INDENTED_CODE, True), (NESTED_TABLE, False)):
+            with self.subTest(held=held):
+                _, chunks = ingest.chunk_page(nested_doc(inner), "", 6000)
+                self.assertGreater(len(chunks), 1)
+                self.assertEqual({c.cut_changed for c in chunks}, {held})
 
 
 class DiscoveryTests(unittest.TestCase):
@@ -1784,7 +1811,7 @@ class WriteLoopTests(unittest.TestCase):
         code, report = self.write("--all")
         self.assertEqual(report["instances"][INSTANCE], {
             "completed": 1, "already_written": 2, "failed": 0, "refused": 0, "pending": 0, "unknown": 0,
-            "not_attempted": 0, "held_repeated_path": 0, "held_shared_source": 0,
+            "not_attempted": 0, "held_repeated_path": 0, "held_shared_source": 0, "held_cut_changed": 0,
         })
         _, status = run_main(["status", "--run", self.run_dir])
         self.assertEqual(status["instances"][INSTANCE]["completed"], 3)
@@ -2047,6 +2074,28 @@ class WriteLoopTests(unittest.TestCase):
                 self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
                 self.assertEqual(self.calls("--no-wait"), 1)
                 self.tearDown()
+
+    def test_a_chunk_a_size_cut_changed_is_held_by_every_write(self) -> None:
+        # `prepare` marks each part of a section a size cut would send changed, and lists the section; every write,
+        # --force included, holds those parts and names them, and sends the page's other chunks.
+        (self.docs / "beta.md").write_text(nested_doc(NESTED_INDENTED_CODE))
+        _, prepared = run_main(["prepare", "--run", self.run_dir])
+        self.assertEqual(
+            [(s["page"].rsplit("/", 1)[-1], s["section"]) for s in prepared["sections_a_cut_would_change"]],
+            [("beta.md", "Guide > Limits")],
+        )
+        manifest = ingest.read_jsonl(Path(self.run_dir, "manifest.jsonl"))
+        held = [r["id"] for r in manifest if r.get("cut_changed")]
+        self.assertGreater(len(held), 1)
+        for flag in ((), ("--force",)):
+            with self.subTest(flag=flag):
+                code, report = self.write("--all", *flag)
+                self.assertEqual(code, 1)
+                self.assertEqual(report["instances"][INSTANCE]["held_cut_changed"], len(held))
+                self.assertEqual(sorted(e["chunk"] for e in report["held_cut_changed"]), sorted(held))
+                self.assertEqual(report["held_cut_changed_next"], ingest.CUT_CHANGED_NEXT)
+        _, status = run_main(["status", "--run", self.run_dir])
+        self.assertEqual(status["instances"][INSTANCE]["held_cut_changed"], len(held))
 
     def kept_beside_dropped(self, dropped_status: str) -> tuple[dict[str, Any], str]:
         """One chunk of a page queued with its id, then another chunk of the page sent with no id back (`sending`), or
