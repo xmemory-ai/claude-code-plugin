@@ -1382,6 +1382,8 @@ class ChunkingTests(unittest.TestCase):
         # Outside a table a pipe is part of the path, after a pipe of the prose before the label too: the quote names
         # the real `A | B` section, which carries the note. In a row of a table, as the parser reads one, a cell ends at
         # a pipe, the first cell of a row written with no leading pipe included, and in a table a list or a quote holds.
+        # A pipe the row escapes (`\|`) or writes as a character reference (`&#124;`) stays in its cell, as the parser
+        # reads it, and is part of the path.
         quotes = {
             "a line of its own": ("Section path: Guide > A | B", "A | B"),
             "after a pipe in prose": ("Use a | b here. Section path: Guide > A | B", "A | B"),
@@ -1391,6 +1393,12 @@ class ChunkingTests(unittest.TestCase):
                 "- Paths:\n\n  | Name | Path |\n  | --- | --- |\n  | n | Section path: Guide > A | 1 |", "A"
             ),
             "in a table in a quote": ("> | Name | Path |\n> | --- | --- |\n> | n | Section path: Guide > A | 1 |", "A"),
+            "escaped in a table cell": (
+                "| Name | Path |\n| --- | --- |\n| n | Section path: Guide > A \\| B | 1 |", "A | B"
+            ),
+            "a character reference in a table cell": (
+                "| Name | Path |\n| --- | --- |\n| n | Section path: Guide > A &#124; B | 1 |", "A | B"
+            ),
         }
         for shape, (quote, heading) in quotes.items():
             with self.subTest(shape):
