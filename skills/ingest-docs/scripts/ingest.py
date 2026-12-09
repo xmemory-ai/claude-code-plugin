@@ -3277,35 +3277,57 @@ def cmd_write(args: argparse.Namespace) -> int:
 
 
 def mark_stored(run: Run, instances: list[str], args: argparse.Namespace) -> int:
-    """Record the write that left each `unknown` chunk unknown as stored, after a check found what it says in the
-    instance: a write of the chunk's current text, or of an earlier one, whose new text the next write then sends.
-
-    Only `unknown` chunks are touched, and nothing is sent: this closes the question so a later `--resend-unknown`
-    does not store them a second time.
+    """Record as stored each write a check found in the instance, as `--chunks` names it: the write that left a chunk
+    of the manifest `unknown`, of its current text or an earlier one (whose new text the next write then sends), or a
+    write of a page under a chunk id a later `prepare` replaced, by that id, as the report lists it (`earlier_writes`).
+    A chunk such earlier writes hold marks none of them, since only the check knows which it found: the answer lists
+    them under `earlier_writes_to_name`, and the exit code is 1.
+    Nothing is sent: this closes the question so a later `--resend-unknown` does not store them a second time.
     """
+    [instance] = instances
     log = WriteLog(run)
     manifest = run.load_manifest()
     renamed = log.renamed_away({row["id"] for row in manifest}, run.load_chunk_pages())
-    marked, left = [], []
-    rows = []
-    for chunk in select_chunks(manifest, args):
-        for instance in instances:
-            state = log.state(instance, chunk["id"], chunk["hash"], renamed.get((instance, chunk["url"]), ()))
-            entry = {"chunk": chunk["id"], "instance": instance}
-            if state.name == "unknown" and state.attempt is not None:
-                # The attempt that may have landed is what is marked, of the current text or an earlier one, with its
-                # page's source, so `prepare` knows records may be stored under it; when the page's writes under ids a
-                # later prepare replaced hold the chunk, each of those is marked, under its own id.
-                for attempt in state.earlier or (state.attempt,):
-                    rows.append({"at": now_iso(), **entry, "chunk": attempt.row["chunk"], "hash": attempt.hash,
-                                 "url": attempt.url or chunk.get("url", ""), "status": "completed",
-                                 "note": "marked stored after a check"})
-                marked.append(entry)
-            else:
+    # The page writes under replaced ids that may have landed and cannot be followed, by the id each was sent under.
+    earlier: dict[str, tuple[Attempt, str]] = {
+        attempt.row["chunk"]: (attempt, url)
+        for (owner, url), attempts in renamed.items()
+        if owner == instance
+        for attempt in attempts
+        if not (attempt.status in ("queued", "pending") and attempt.write_id)
+    }
+    by_id = {row["id"]: row for row in manifest}
+    # Each id once, however often it is named: a write recorded twice would read as two.
+    wanted = list(dict.fromkeys(c.strip() for c in args.chunks.split(",") if c.strip()))
+    unknown = [c for c in wanted if c not in by_id and c not in earlier]
+    if unknown:
+        raise UsageError(
+            f"unknown chunk ids: {', '.join(unknown)} (name chunks of the manifest, or the earlier writes a report "
+            "lists under `earlier_writes` that are still unsettled)"
+        )
+    marked, left, to_name, rows = [], [], [], []
+    for name in wanted:
+        entry = {"chunk": name, "instance": instance}
+        if name in earlier:
+            attempt, url = earlier[name]
+        else:
+            chunk = by_id[name]
+            state = log.state(instance, name, chunk["hash"], renamed.get((instance, chunk["url"]), ()))
+            if state.name != "unknown" or state.attempt is None:
                 left.append({**entry, "status": state.name})
+                continue
+            if state.earlier:
+                to_name.append({**entry, "earlier_writes": list(dict.fromkeys(a.row["chunk"] for a in state.earlier))})
+                continue
+            attempt, url = state.attempt, chunk.get("url", "")
+        # The attempt that may have landed is what is marked, of the current text or an earlier one, with its page's
+        # source, so `prepare` knows records may be stored under it.
+        rows.append({"at": now_iso(), **entry, "chunk": attempt.row["chunk"], "hash": attempt.hash,
+                     "url": attempt.url or url, "status": "completed", "note": "marked stored after a check"})
+        marked.append(entry)
     append_log(run.state, rows)
-    emit({"run": str(run.root), "marked_stored": marked, "not_unknown": left})
-    return 0
+    emit({"run": str(run.root), "marked_stored": marked, "not_unknown": left, "earlier_writes_to_name": to_name})
+    return 1 if to_name else EXIT_OK
 
 
 def refused_entry(chunk: str, instance: str, row: dict[str, Any]) -> dict[str, Any]:
@@ -3413,14 +3435,18 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
                 counts[instance]["pending"] += 1
             elif step == "hold_unknown":
                 counts[instance]["unknown"] += 1
+                # Every write of the page that holds the chunk is listed, so a check settles each by its own id.
+                earlier_writes = list(dict.fromkeys(a.row["chunk"] for a in state.earlier))
                 reason = (
-                    f"{MAY_HAVE_LANDED}: a write of this page under chunk id {row['chunk']}, which a later `prepare` "
-                    "named otherwise, may have landed (check whether it is stored: if it is, --mark-stored on this "
-                    "chunk records it; if not, --resend-unknown sends the page's chunks)"
+                    f"{MAY_HAVE_LANDED}: writes of this page under chunk ids {', '.join(earlier_writes)}, which a "
+                    "later `prepare` named otherwise, may have landed (check whether each is stored: --mark-stored "
+                    "naming the ones found by those ids records them; if none is, --resend-unknown sends the page's "
+                    "chunks)"
                     if state.earlier
                     else row.get("error") or f"{MAY_HAVE_LANDED}: the run stopped while this write was being sent"
                 )
-                held.append({"chunk": chunk["id"], "instance": instance, "error": reason})
+                held.append({"chunk": chunk["id"], "instance": instance, "error": reason,
+                             **({"earlier_writes": earlier_writes} if earlier_writes else {})})
             elif step in HELD_BY:
                 counts[instance][HELD_BY[step]] += 1
                 held_lists[HELD_BY[step]].append(held_entry(chunk, instance))
