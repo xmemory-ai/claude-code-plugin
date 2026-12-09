@@ -93,6 +93,13 @@ REPEATED_PATH_NEXT = (
     "remembered: it releases them for that write alone, so pass it on a later write only while the instance's keys "
     "still allow for repeated paths"
 )
+# What to do about a chunk held for a size cut that changes its section; the report carries it when there is one.
+CUT_CHANGED_NEXT = (
+    "these chunks are parts of a section too long for one chunk, and cutting it changes what the parser reads in it "
+    "(a table's rows, inline code or a code block, as for code inside a list inside a quote): sent, they would store "
+    "that content changed. Split the section on its page under headings of its own, or raise --max-chars so it fits "
+    "one chunk, then prepare again; no flag releases them as they are"
+)
 # What to do about a chunk held for a source it shares with another page; the report carries it when there is one.
 SHARED_SOURCE_NEXT = (
     "these chunks come from pages whose Source: lines xmemory may read as one (prepare's shared_sources_file lists "
@@ -1109,6 +1116,8 @@ class Unit:
     part: tuple[int, int] | None = None
     # For a part of a split section, the heading path of the block it starts with (`split_unit`).
     trail: list[str] | None = None
+    # A size cut of its section changes what the parser reads in it (`split_unit`): every write holds it.
+    cut_changed: bool = False
 
     @property
     def length(self) -> int:
@@ -1349,12 +1358,12 @@ def page_units(blocks: list[Block], max_chars: int) -> list[Unit]:
             pending.extend(unit.blocks)
             continue
         if pending:
-            unit = Unit(unit.path, pending + unit.blocks, unit.part, unit.trail)
+            unit = replace(unit, blocks=pending + unit.blocks)
             pending = []
         merged.append(unit)
     if pending and merged:
         last = merged[-1]
-        merged[-1] = Unit(last.path, last.blocks + pending, last.part, last.trail)
+        merged[-1] = replace(last, blocks=last.blocks + pending)
     elif pending:
         merged.append(Unit([], pending))
     return merged
@@ -1364,10 +1373,13 @@ def split_unit(unit: Unit, max_chars: int) -> list[Unit]:
     if unit.length <= max_chars:
         return [unit]
     parts = pack_blocks(unit.blocks, max_chars)
+    # Each part is read back as it is sent: a cut that leaves the parser reading other table rows, inline code or code
+    # in the parts than in the section holds every part (`Unit.cut_changed`) rather than send it changed.
+    changed = reads_otherwise(unit.blocks, parts, code_cut=True)
     if len(parts) == 1:
-        return [Unit(unit.path, parts[0])]
+        return [Unit(unit.path, parts[0], cut_changed=changed)]
     # Each part's breadcrumb is the heading path of the block it starts with.
-    return [Unit(unit.path, part, (i + 1, len(parts)), list(part[0].path)) for i, part in enumerate(parts)]
+    return [Unit(unit.path, part, (i + 1, len(parts)), list(part[0].path), changed) for i, part in enumerate(parts)]
 
 
 def section_label(units: list[Unit]) -> str:
@@ -1654,9 +1666,13 @@ def line_code_spans(lines: list[str], apart: set[int], opening: set[int]) -> dic
 ParsedValues = tuple[list[tuple[str, ...]], set[tuple[str, ...]], list[str], list[str]]
 
 
+# An HTML `<pre>` element opening: code the parser leaves as raw HTML.
+PRE_TAG = re.compile(r"<pre[\s>]", re.IGNORECASE)
+
+
 def parsed_values(text: str) -> ParsedValues:
     """What the parser reads in ``text`` that a cut must leave as it is: its tables' body rows in order, their header
-    rows, its inline code and its code blocks, each by content."""
+    rows, its inline code and its code blocks, an HTML `<pre>` block among them, each by content."""
     body: list[tuple[str, ...]] = []
     head: set[tuple[str, ...]] = set()
     spans: list[str] = []
@@ -1678,9 +1694,24 @@ def parsed_values(text: str) -> ParsedValues:
             if row is not None:
                 row.append(token.content)
             spans.extend(child.content for child in token.children or [] if child.type == "code_inline")
-        elif token.type in ("fence", "code_block"):
+        elif token.type in ("fence", "code_block") or (token.type == "html_block" and PRE_TAG.search(token.content)):
             code.append(token.content)
     return body, head, spans, code
+
+
+def reads_otherwise(whole: list[Block], parts: list[list[Block]], *, code_cut: bool = False) -> bool:
+    """Whether ``parts``, each read as it is sent (`join_blocks`), give the parser other table body rows, header rows,
+    inline code or code than ``whole`` does. With ``code_cut``, code cut between its lines into consecutive blocks
+    (`expand_oversize`) reads as the code it was cut from, by its text in order."""
+    body, head, spans, code = parsed_values(join_blocks(whole))
+    read = [parsed_values(join_blocks(part)) for part in parts]
+    codes = [c for *_, cs in read for c in cs]
+    return (
+        [row for rows, *_ in read for row in rows] != body
+        or set().union(*(h for _, h, *_ in read)) != head
+        or [s for _, _, ss, _ in read for s in ss] != spans
+        or ("".join(codes) != "".join(code) if code_cut else codes != code)
+    )
 
 
 def cut_at_quoted_lines(block: Block) -> list[Block]:
@@ -1764,14 +1795,7 @@ def cut_at_quoted_lines(block: Block) -> list[Block]:
     # The pieces are read back as each is sent (`join_blocks`): a cut that would change what the parser reads as a
     # table's cells, inline code or a code block (a table that a piece leaves out of the lists and quotes holding it,
     # a backtick inside raw HTML taken to open code) is not made, and the section's path line follows the whole block.
-    whole = parsed_values(join_blocks([block]))
-    read = [parsed_values(join_blocks([piece])) for piece in pieces]
-    if (
-        [row for body, *_ in read for row in body] != whole[0]
-        or set().union(*(head for _, head, *_ in read)) != whole[1]
-        or [span for _, _, spans, _ in read for span in spans] != whole[2]
-        or [code for *_, codes in read for code in codes] != whole[3]
-    ):
+    if reads_otherwise([block], [[piece] for piece in pieces]):
         return [block]
     return pieces
 
@@ -1854,6 +1878,8 @@ class Chunk(NamedTuple):
     # It holds a section whose heading path its page uses more than once (`assign_paths`): `write` holds such a chunk
     # until the instance's keys are said to allow for that.
     repeated: bool = False
+    # It holds part of a section a size cut changes (`Unit.cut_changed`): every write holds it.
+    cut_changed: bool = False
 
 
 def chunk_page(
@@ -1907,7 +1933,7 @@ def chunk_page(
             if match_key(path_of(lead)) in repeated_keys:
                 opening += f"\n{REPEATED_PATH_NOTE}"
             body = f"{opening}\n\n{body}"
-        chunks.append(Chunk(section_label(group), body, holds_repeat(held)))
+        chunks.append(Chunk(section_label(group), body, holds_repeat(held), any(u.cut_changed for u in group)))
     if repeated is not None:
         repeated.extend(listed(path) for path in repeats)
     return title, chunks
@@ -2027,7 +2053,7 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
         if not sections:
             empty_pages += 1
             continue
-        for section, body, repeated_path in sections:
+        for section, body, repeated_path, cut_changed in sections:
             chunk_id = short_hash(f"{page['key']}\n{section}")
             suffix = 2
             while chunk_id in used_ids:
@@ -2053,6 +2079,8 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
                 # Holds a heading path its page repeats, as the chunker found it: `write` holds it unless that write
                 # is told the instance's keys allow for that.
                 "repeated": repeated_path,
+                # Part of a section a size cut changes, as the chunker found it: every write holds it.
+                "cut_changed": cut_changed,
             })
     # Two pages whose `Source:` lines xmemory reads as one give a key on `[source_url, section]` the same value for two
     # sections of one path: every chunk of such pages is held unless its write is told such pages are keyed apart
@@ -2095,6 +2123,10 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
     run.preparing.unlink(missing_ok=True)
     config["prepared_at"] = now_iso()
     run.save_config(config)
+    # Each section a size cut changes, by its page and its parts' breadcrumb without the part.
+    cut_sections = list(dict.fromkeys(
+        (row["url"], re.sub(r" \(part \d+ of \d+\)$", "", row["section"])) for row in manifest if row["cut_changed"]
+    ))
     sizes = sorted(row["chars"] for row in manifest)
     emit({
         "run": str(run.root),
@@ -2124,6 +2156,10 @@ def prepare_locked(run: Run, args: argparse.Namespace) -> int:
         "pages_sharing_a_source": len({row["page"] for row in manifest if row.get("shared_source")}),
         "shared_sources": [urls[:10] for urls in shared.values()][:20],
         "shared_sources_file": str(run.shared_sources),
+        # Sections too long for one chunk whose cut changes a table's rows or code: `write` holds their chunks, whatever
+        # it is told, until the page splits the section or it fits one chunk (SKILL.md, step 3).
+        "sections_a_cut_would_change": [{"page": url, "section": section} for url, section in cut_sections][:20],
+        "sections_a_cut_would_change_count": len(cut_sections),
         "max_chars": max_chars,
         "manifest": str(run.manifest),
     })
@@ -2372,8 +2408,8 @@ class Task:
     instance: str
     resume_write_id: str | None = None
     rejection: dict[str, Any] | None = None  # the server's, once it refused the write
-    # A write followed by its id whose chunk is held, the hold's report bucket (held_repeated_path or
-    # held_shared_source): no fresh copy of it is sent.
+    # A write followed by its id whose chunk is held, the hold's report bucket (`HELD_BY`): no fresh copy of it is
+    # sent.
     fresh_held: str = ""
     # Set once this run logs the chunk's `sending` row: a failure logged before it sent nothing (`preflight`).
     sent: bool = False
@@ -2463,9 +2499,10 @@ class Writer:
             state, bool(chunk.get("repeated")), self.repeats_keyed, force=self.force,
             resend_refused=self.resend_refused, resend_unknown=self.resend_unknown,
             shared_held=bool(chunk.get("shared_source")) and not self.shared_keyed,
+            cut_held=bool(chunk.get("cut_changed")),
         )
         row = state.attempt.row if state.attempt is not None else {}
-        if step == "send" or step in ("hold_repeated", "hold_shared"):
+        if step == "send" or step in HELD_BY:
             return None
         if step == "skip":
             return Outcome(task, "already_written", row.get("write_id"))
@@ -3127,7 +3164,7 @@ class WriteLog:
 
 def next_step(
     state: ChunkState, repeated: bool, repeats_keyed: bool, *, force: bool = False, resend_refused: bool = False,
-    resend_unknown: bool = False, shared_held: bool = False,
+    resend_unknown: bool = False, shared_held: bool = False, cut_held: bool = False,
 ) -> str:
     """What `write` does with a chunk for one instance, and what `status` counts it as (asked with no flags):
 
@@ -3136,7 +3173,8 @@ def next_step(
     check (--mark-stored, --resend-unknown or --force), `hold_repeated` while its page repeats a heading path and the
     write is not told the keys allow for that (`repeats_keyed`, --repeated-paths-keyed), `hold_shared` while its page
     shares its source with another and the write is not told the keys keep such pages apart (`shared_held`,
-    --shared-sources-keyed); or `send` it.
+    --shared-sources-keyed); `hold_cut`, whatever it is told, while a size cut changes what its section reads
+    (`cut_held`); or `send` it.
     """
     if state.name == "pending":
         return "follow"
@@ -3146,11 +3184,17 @@ def next_step(
         return "hold_refused"
     if state.name == "unknown" and not (force or resend_unknown):
         return "hold_unknown"
+    if cut_held:
+        return "hold_cut"
     if repeated and not repeats_keyed:
         return "hold_repeated"
     if shared_held:
         return "hold_shared"
     return "send"
+
+
+# Each hold `next_step` gives, by the report bucket that counts it.
+HELD_BY = {"hold_repeated": "held_repeated_path", "hold_shared": "held_shared_source", "hold_cut": "held_cut_changed"}
 
 
 def append_log(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -3283,8 +3327,8 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
     log = WriteLog(run)
     tasks: list[Task] = []
     buckets = ("completed", "already_written", "failed", "refused", "pending", "unknown", "not_attempted",
-               "held_repeated_path", "held_shared_source")
-    counts = {i: dict.fromkeys(buckets, 0) for i in instances}
+               "held_repeated_path", "held_shared_source", "held_cut_changed")
+    counts: dict[str, dict[str, int]] = {i: dict.fromkeys(buckets, 0) for i in instances}
     held: list[dict[str, Any]] = []  # unknown from earlier runs: listed, so each can be checked
     held_refused: list[dict[str, Any]] = []  # refused in an earlier run: never sent again as it is
     # A chunk with a heading path its page repeats is sent only by a write told that every instance it names keys
@@ -3295,6 +3339,8 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
     repeats_keyed, shared_keyed = args.repeated_paths_keyed, args.shared_sources_keyed
     held_repeated: list[dict[str, Any]] = []
     held_shared: list[dict[str, Any]] = []
+    held_cut: list[dict[str, Any]] = []
+    held_lists = {"held_repeated_path": held_repeated, "held_shared_source": held_shared, "held_cut_changed": held_cut}
 
     def perform(task: Task) -> Outcome:
         try:
@@ -3337,6 +3383,7 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
                 state, bool(chunk.get("repeated")), repeats_keyed, force=args.force,
                 resend_refused=args.resend_refused, resend_unknown=args.resend_unknown,
                 shared_held=bool(chunk.get("shared_source")) and not shared_keyed,
+                cut_held=bool(chunk.get("cut_changed")),
             )
             if step == "skip":
                 counts[instance]["already_written"] += 1
@@ -3356,14 +3403,14 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
                     else row.get("error") or f"{MAY_HAVE_LANDED}: the run stopped while this write was being sent"
                 )
                 held.append({"chunk": chunk["id"], "instance": instance, "error": reason})
-            elif step in ("hold_repeated", "hold_shared"):
-                bucket = "held_repeated_path" if step == "hold_repeated" else "held_shared_source"
-                counts[instance][bucket] += 1
-                (held_repeated if step == "hold_repeated" else held_shared).append(held_entry(chunk, instance))
+            elif step in HELD_BY:
+                counts[instance][HELD_BY[step]] += 1
+                held_lists[HELD_BY[step]].append(held_entry(chunk, instance))
             else:
                 resume = state.attempt.write_id if step == "follow" and state.attempt is not None else None
                 fresh_held = (
-                    "held_repeated_path" if chunk.get("repeated") and not repeats_keyed
+                    "held_cut_changed" if chunk.get("cut_changed")
+                    else "held_repeated_path" if chunk.get("repeated") and not repeats_keyed
                     else "held_shared_source" if chunk.get("shared_source") and not shared_keyed
                     else ""
                 )
@@ -3414,7 +3461,7 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
         if outcome.held_fresh:
             bucket[outcome.held_fresh] += 1
             entry = held_entry(outcome.task.chunk, outcome.task.instance)
-            (held_repeated if outcome.held_fresh == "held_repeated_path" else held_shared).append(entry)
+            held_lists[outcome.held_fresh].append(entry)
         if outcome.status == "refused":
             row = {"error": outcome.error, "rejection": outcome.rejection}
             refused.append(refused_entry(outcome.task.chunk["id"], outcome.task.instance, row))
@@ -3445,6 +3492,9 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
         "held_shared_source": held_shared[:20],
         "held_shared_source_count": len(held_shared),
         **({"held_shared_source_next": SHARED_SOURCE_NEXT} if held_shared else {}),
+        "held_cut_changed": held_cut[:20],
+        "held_cut_changed_count": len(held_cut),
+        **({"held_cut_changed_next": CUT_CHANGED_NEXT} if held_cut else {}),
         "seconds": int(time.monotonic() - started),
         "log": str(run.state),
     }
@@ -3457,7 +3507,7 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
         return 130
     if writer.stop_reason:
         return 3
-    return 1 if failures or unknown or refused or held_refused or held_repeated or held_shared else 0
+    return 1 if failures or unknown or refused or held_refused or held_repeated or held_shared or held_cut else 0
 
 
 def held_entry(chunk: dict[str, Any], instance: str) -> dict[str, Any]:
@@ -3586,18 +3636,19 @@ def cmd_status(args: argparse.Namespace) -> int:
     # What a plain `write` would do with each chunk (`next_step`), counted: a held chunk under its reason, one it would
     # send under where it stands (`outdated`: an earlier text of it was written).
     counted = {"skip": "completed", "follow": "pending", "hold_refused": "refused", "hold_unknown": "unknown",
-               "hold_repeated": "held_repeated_path", "hold_shared": "held_shared_source"}
+               **HELD_BY}
     report = {}
     for instance in log.instances:
-        states = dict.fromkeys(
+        states: dict[str, int] = dict.fromkeys(
             ("completed", "failed", "refused", "pending", "unknown", "outdated", "not_written", "held_repeated_path",
-             "held_shared_source"),
+             "held_shared_source", "held_cut_changed"),
             0,
         )
         for chunk in manifest:
             state = log.state(instance, chunk["id"], chunk["hash"], renamed.get((instance, chunk["url"]), ()))
             step = next_step(
                 state, bool(chunk.get("repeated")), False, shared_held=bool(chunk.get("shared_source")),
+                cut_held=bool(chunk.get("cut_changed")),
             )
             states[counted.get(step, state.name)] += 1
         report[instance] = states
