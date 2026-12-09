@@ -1591,22 +1591,42 @@ def readings(text: str) -> tuple[str, str]:
     return text, re.sub(r"<[^<>\n]*>|[*_~`\\]", "", plain)
 
 
+def table_cells(line: str) -> list[str]:
+    """A table row's cells as the parser splits them: at each pipe a backslash does not escape, an escaped pipe kept in
+    its cell as a pipe.
+    A character reference (`&#124;`) is read only after the split, so it splits nothing."""
+    cells: list[str] = []
+    current, last = "", 0
+    for at, char in enumerate(line):
+        if char != "|":
+            continue
+        if at and line[at - 1] == "\\":
+            current += line[last : at - 1]
+            last = at
+        else:
+            cells.append(current + line[last:at])
+            current, last = "", at + 1
+    cells.append(current + line[last:])
+    return cells
+
+
 def quoted_paths(text: str, rows: Container[int] = ()) -> list[str]:
     """The paths a piece of the page's own text names in what reads like a path line, the label read case aside and
     under any markup (`readings`): in a list, a quote, a table cell or a heading's text alike, and wherever in a line
-    it stands, since a piece cut from a long line or paragraph can start right before it. On a row of a table, as the
-    parse reads one (`rows`, the lines of `text` by index: `table_rows`), a cell ends at the next pipe; anywhere else a
-    pipe is part of the path, one in the prose before the label included."""
+    it stands, since a piece cut from a long line or paragraph can start right before it.
+    On a row of a table, as the parse reads one (`rows`, the lines of `text` by index: `table_rows`), each cell is read
+    on its own, as the parser splits the row (`table_cells`), so a path ends with its cell; anywhere else a pipe is part
+    of the path, one in the prose before the label included."""
     found: dict[str, str] = {}
-    lines = [readings(line) for line in text.split("\n")]
+    lines = text.split("\n")
+    prose = [readings("" if n in rows else line) for n, line in enumerate(lines)]
+    cells = [readings(cell) for n, line in enumerate(lines) if n in rows for cell in table_cells(line)]
     for way in range(2):
-        # Read line by line, so each line keeps its index whatever a character reference in it decodes to.
-        reading = "\n".join(line[way].replace("\n", " ") for line in lines)
-        for m in QUOTED_PATH.finditer(reading):
-            path = m.group(1)
-            if reading.count("\n", 0, m.start(1)) in rows:
-                path = path.split("|")[0]
-            found.setdefault(match_key(path), path.strip())
+        # The prose is read line by line, so a label written over two lines is read; each cell is read on its own.
+        reading = "\n".join(line[way].replace("\n", " ") for line in prose)
+        for piece in (reading, *(cell[way].replace("\n", " ") for cell in cells)):
+            for m in QUOTED_PATH.finditer(piece):
+                found.setdefault(match_key(m.group(1)), m.group(1).strip())
     return list(found.values())
 
 
