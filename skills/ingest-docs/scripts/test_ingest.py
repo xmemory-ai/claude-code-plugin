@@ -1337,6 +1337,29 @@ class ChunkingTests(unittest.TestCase):
         self.assertEqual((repeated, chunks[0].repeated), (["API > Limits"], True))
         self.assertIn(f"{ingest.SECTION_PATH}API > Limits\n{ingest.REPEATED_PATH_NOTE}", chunks[0].body)
 
+    def test_a_raw_html_heading_holds_its_section_as_a_repeated_path(self) -> None:
+        # An HTML heading element in the page's Markdown names a section the path line cannot, as a heading inside a
+        # list item does: its section's path counts as repeated, wherever the page writes it.
+        # An HTML element that is no heading, and a heading tag shown as code, leave the section as it is.
+        held = {
+            "an HTML block": "<h2>Mobile</h2>\n\nThe limit is 5.\n\n<h2>Desktop</h2>\n\nThe limit is 9.",
+            "inside a div": "<div>\n<h2>Mobile</h2>\n<p>The limit is 5.</p>\n<H2 class=\"x\">Desktop</H2>\n</div>",
+            "inside a list item": "- <h3>Mobile</h3>\n\n  The limit is 5.\n- <h3>Desktop</h3>\n\n  The limit is 9.",
+            "inside a quote": "> <h3>Mobile</h3>\n>\n> The limit is 5.",
+            "inline in a paragraph": "Phones: <h4>Mobile</h4> The limit is 5.",
+        }
+        kept = {
+            "a rule and a header element": "<hr>\n\n<header>Limits</header>\n\nThe limit is 5.",
+            "a tag in inline code": "Write `<h2>` for a title. The limit is 5.",
+            "a tag in a code block": "```html\n<h2>Mobile</h2>\n```\n\nThe limit is 5.",
+        }
+        for label, body in [*held.items(), *kept.items()]:
+            with self.subTest(label):
+                repeated: list[str] = []
+                _, chunks = ingest.chunk_page(f"# API\n\n## Limits\n\n{body}\n", "", 6000, repeated=repeated)
+                expected = (["API > Limits"], True) if label in held else ([], False)
+                self.assertEqual((repeated, chunks[0].repeated), expected)
+
     def test_a_pipe_ends_a_quoted_path_only_in_a_table_row(self) -> None:
         # Outside a table a pipe is part of the path, after a pipe of the prose before the label too: the quote names
         # the real `A | B` section, which carries the note. In a row of a table, as the parser reads one, a cell ends at
