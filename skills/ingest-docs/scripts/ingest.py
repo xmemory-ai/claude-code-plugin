@@ -3001,7 +3001,8 @@ class ChunkState:
     name: str  # completed | pending | unknown | refused | failed | outdated | not_written
     attempt: Attempt | None = None  # the attempt that decides it
     refused_since: bool = False  # completed, then a rewrite of the same text was refused
-    # The page's writes under ids a later prepare replaced that hold it (`WriteLog.renamed_away`), `attempt` among them.
+    # The page's writes under ids a later prepare replaced that hold it (`WriteLog.renamed_away`), `attempt` among them
+    # unless it is the chunk's own write in flight, followed first.
     earlier: tuple[Attempt, ...] = ()
 
 
@@ -3086,9 +3087,13 @@ class WriteLog:
         followed = next((a for a in gating if a.status in ("queued", "pending") and a.write_id), None)
         if followed is not None:
             return ChunkState("pending", followed, earlier=gating)
+        held = next((a for a in reversed(tried) if a.status in MAY_HOLD), None)
+        # The chunk's own write in flight by its id is followed before the page's hold decides it, under an
+        # override too, since a copy sent beside it would land with its id lost; the hold decides once it has ended.
+        if gating and held is not None and held.status in ("queued", "pending") and held.write_id:
+            return ChunkState("pending", held, earlier=gating)
         if gating:
             return ChunkState("unknown", gating[0], earlier=gating)
-        held = next((a for a in reversed(tried) if a.status in MAY_HOLD), None)
         mine = [a for a in tried if a.hash == text_hash]
         if held is not None and held.hash == text_hash:
             if held.status == "completed":
@@ -3338,7 +3343,7 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
             elif step == "hold_refused":
                 counts[instance]["refused"] += 1
                 held_refused.append(refused_entry(chunk["id"], instance, row))
-            elif step == "follow" and state.earlier:
+            elif step == "follow" and any(a is state.attempt for a in state.earlier):
                 # Followed above and still in flight: the chunk waits for it.
                 counts[instance]["pending"] += 1
             elif step == "hold_unknown":
@@ -3365,8 +3370,9 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
                 attempt = state.attempt
                 earlier = resume is not None and attempt is not None and attempt.hash != chunk["hash"]
                 sent = dict(chunk, hash=attempt.hash, url=attempt.url or chunk.get("url", "")) if earlier else chunk
+                # Under the page's hold, the chunk is decided again once its own followed write has ended.
                 tasks.append(Task(sent, instance, resume, fresh_held=fresh_held, follows_earlier=earlier,
-                                  current=chunk if earlier else None))
+                                  current=chunk if earlier or state.earlier else None))
     total = len(tasks)
     progress(f"[write] {total} writes to send ({'pilot' if args.sync else 'bulk'}, {args.concurrency} at a time)")
     started = time.monotonic()

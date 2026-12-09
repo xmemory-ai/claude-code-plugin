@@ -136,6 +136,11 @@ if command == "write-status":
     # Only a write sent long ago (its id starts 11111111-) is too old to look up; a write sent now is found.
     if mode == "old_status_not_found" and write_id.startswith("11111111-"):
         out({"write_id": write_id, "write_status": "not_found"})
+    # Only a write sent long ago is too old to look up; any other is still being processed.
+    if mode == "old_status_not_found_else_pending":
+        if write_id.startswith("11111111-"):
+            out({"write_id": write_id, "write_status": "not_found"})
+        out({"write_id": write_id, "write_status": "extracting", "timed_out": True}, 5)
     if mode == "in_progress_status":
         polls = sum(1 for line in open(os.path.join(state, "calls.jsonl")) if "write-status" in json.loads(line))
         if polls <= 6:
@@ -2041,6 +2046,63 @@ class WriteLoopTests(unittest.TestCase):
                     code, report = self.write("--chunks", new["id"], "--resend-unknown")
                 self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 1))
                 self.assertEqual(self.calls("--no-wait"), 1)
+                self.tearDown()
+
+    def kept_beside_dropped(self, dropped_status: str) -> tuple[dict[str, Any], str]:
+        """One chunk of a page queued with its id, then another chunk of the page sent with no id back (`sending`), or
+        queued with an id too old to look up by the next write (`pending`); a refresh then drops the second and keeps
+        the first, its text unchanged: (the kept chunk, its write's id)."""
+        parts = {f"Part {n}": f"Part {n} allows {n} seats. " * 12 for n in (1, 2, 3)}
+        (self.docs / "beta.md").write_text(page("Beta", parts))
+        run_main(["prepare", "--run", self.run_dir, "--max-chars", "500"])
+        manifest = Path(self.run_dir, "manifest.jsonl")
+        beta = [r for r in ingest.read_jsonl(manifest) if "beta" in r["url"]]
+        kept = next(r for r in beta if "Part 1" in Path(self.run_dir, r["file"]).read_text())
+        dropped = next(r for r in beta if "Part 2" in Path(self.run_dir, r["file"]).read_text())
+        self.mode("pending")
+        self.write("--chunks", kept["id"], "--status-timeout", "1")
+        self.assertEqual(self.calls("--no-wait"), 1)
+        state = Path(self.run_dir, "state.jsonl")
+        [queued] = sorted({r["write_id"] for r in ingest.read_jsonl(state) if r.get("write_id")})
+        row = {"at": "then", "instance": INSTANCE, "chunk": dropped["id"], "hash": dropped["hash"],
+               "url": dropped["url"], "status": dropped_status}
+        if dropped_status == "pending":
+            row["write_id"] = "11111111-0000-4000-8000-000000000002"
+        ingest.append_log(state, [row])
+        (self.docs / "beta.md").write_text(page("Beta", {n: parts[n] for n in ("Part 1", "Part 3")}))
+        run_main(["prepare", "--run", self.run_dir, "--max-chars", "500"])
+        now = {r["id"]: r["hash"] for r in ingest.read_jsonl(manifest) if "beta" in r["url"]}
+        self.assertEqual((now.get(kept["id"]), dropped["id"] in now), (kept["hash"], False))
+        return kept, queued
+
+    def test_a_kept_chunk_s_write_in_flight_is_followed_before_its_page_s_hold_decides(self) -> None:
+        # The dropped chunk's write may have landed, but the kept chunk's own write is in flight by its id: every write,
+        # --force and --resend-unknown included, follows that id and sends no copy beside it while it is in flight.
+        for dropped_status in ("sending", "pending"):
+            for flag in ((), ("--force",), ("--resend-unknown",)):
+                with self.subTest(dropped=dropped_status, flag=flag):
+                    self.setUp()
+                    kept, queued = self.kept_beside_dropped(dropped_status)
+                    self.mode("old_status_not_found_else_pending")
+                    polls = self.calls(queued)
+                    _, report = self.write("--chunks", kept["id"], "--status-timeout", "1", *flag)
+                    self.assertEqual((self.calls("--no-wait"), report["instances"][INSTANCE]["pending"]), (1, 1))
+                    self.assertGreater(self.calls(queued), polls)
+                    self.tearDown()
+
+    def test_a_kept_chunk_s_followed_write_that_failed_leaves_its_page_s_hold(self) -> None:
+        # Once the kept chunk's own write has ended unlanded, the page's hold decides as it did before: the dropped
+        # chunk's write may still have landed, so no copy is sent until --resend-unknown says to.
+        for flag in ((), ("--resend-unknown",)):
+            with self.subTest(flag=flag):
+                self.setUp()
+                kept, _ = self.kept_beside_dropped("sending")
+                self.mode("fail_status")
+                _, report = self.write("--chunks", kept["id"], "--status-timeout", "1", *flag)
+                if flag:
+                    self.assertGreater(self.calls("--no-wait"), 1)
+                else:
+                    self.assertEqual((self.calls("--no-wait"), report["instances"][INSTANCE]["unknown"]), (1, 1))
                 self.tearDown()
 
     def upgraded_beta(self, status: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
