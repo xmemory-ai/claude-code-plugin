@@ -919,7 +919,8 @@ class Block:
     # The tables a list or a quote holds, by their first line and the line after their last, in the block's own lines:
     # a cut after a path line never falls inside one (`cut_at_quoted_lines`).
     tables: tuple[tuple[int, int], ...] = ()
-    # A list or a quote holding a heading: sections the path line cannot name, so its section counts as repeated.
+    # A list or a quote holding a heading, or a block holding an HTML heading element (`<h2>`): sections the path line
+    # cannot name, so its section counts as repeated.
     nested_heading: bool = False
     # The list items a list or a quote holds: each one's first line and the line after its last, in the block's own
     # lines, and the columns its marker and its content start at (`list_items`); in a piece cut from the block, an item
@@ -962,6 +963,19 @@ def markdown_parser() -> Any:
 # HTML) is text, but for an HTML `<pre>` block, which is code.
 BLOCK_KINDS = {"heading_open": "heading", "fence": "fence", "code_block": "code", "table_open": "table"}
 PRE_BLOCK = re.compile(r"\s*<pre[\s>]", re.I)
+
+
+# An HTML heading element opening (`<h2>`, `<H3 class="x">`), in an HTML block or inline in text.
+HTML_HEADING = re.compile(r"<h[1-6][\s/>]", re.IGNORECASE)
+
+
+def html_heading(token: Any) -> bool:
+    """Whether ``token`` is raw HTML holding a heading element, which renders as a heading but opens no section of
+    the page's path; a tag in code is code, not HTML."""
+    if token.type == "html_block":
+        return bool(HTML_HEADING.search(token.content))
+    children = (token.children or []) if token.type == "inline" else []
+    return any(child.type == "html_inline" and HTML_HEADING.match(child.content) for child in children)
 
 
 def code_kind(token: Any) -> str:
@@ -1049,8 +1063,11 @@ def parse_blocks(markdown: str) -> list[Block]:
                 for t in inner if t.type == "table_open" and t.map is not None
             )
             nested = kind == "text"
-            # A heading inside a list item or a quote opens no section of the page's path (`assign_paths`).
-            heading = nested and any(t.type == "heading_open" for t in inner)
+            # A heading inside a list item or a quote, or an HTML heading element anywhere in a block, opens no section
+            # of the page's path (`assign_paths`).
+            heading = (nested and any(t.type == "heading_open" for t in inner)) or any(
+                html_heading(t) for t in (token, *inner)
+            )
             items = list_items(source, [t for t in inner if t.type == "list_item_open"], start) if nested else ()
             blocks.append(Block(kind, "\n".join(source), code=code if nested else (), tables=tables if nested else (),
                                 nested_heading=heading, items=items))
@@ -1830,7 +1847,8 @@ def assign_paths(blocks: list[Block]) -> list[str]:
         if block.kind == "heading":
             block.quotes_path = bool(quotes)
         own = [(path_of(block), 1)] if block.opens else []
-        # Headings inside a list or a quote open sections its path line cannot name: its section counts as repeated.
+        # Headings inside a list or a quote, and HTML heading elements, open sections its path line cannot name: its
+        # section counts as repeated.
         nested = [(path_of(block), 2)] if block.nested_heading else []
         named.append((block, own + nested + [(path, 2) for path in quotes]))
     counts: dict[str, int] = {}

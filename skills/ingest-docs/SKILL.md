@@ -309,8 +309,9 @@ A primary key is a **unique constraint**: two mentions with the same key values 
     `Section path:` line counts only when it stands on a line of its own and a blank line or the
     line `(This heading path appears more than once on this page.)` follows it, as every line the
     chunk writes does; one inside a code block, a quote, a list or a table, or in a heading's own
-    text, is the page's text, never the section. A heading inside a list item or a quote opens no
-    path of its own, so its section's path counts as repeated (below).
+    text, is the page's text, never the section. A heading inside a list item or a quote, or an HTML
+    heading element (`<h2>`) anywhere in the page, opens no path of its own, so its section's path
+    counts as repeated (below).
     A heading's own title is not enough: two sections of one page often share one
     (`Mobile > Examples` and `Desktop > Examples`).
 
