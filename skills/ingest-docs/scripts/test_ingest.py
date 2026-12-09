@@ -560,6 +560,24 @@ class ChunkingTests(unittest.TestCase):
             self.assertIn(f"\n## {heading}\n", text)
             self.assertEqual(section_of(text, "The value is required.", title), f"Guide > {heading}")
 
+    def test_a_heading_over_several_lines_is_joined_as_the_parser_reads_it(self) -> None:
+        # Inside inline code a line's end reads as a space beside the spaces around it, the next line's indent too, as
+        # the parser reads it, so a literal keeps them all.
+        # Elsewhere, an escaped backtick included, the spaces around a line's end go and the break reads as one space.
+        cases = (
+            ("Use `--name 'A  \nB'`", "Use `--name 'A   B'`"),
+            ("Use `--name 'A  \n   B'`", "Use `--name 'A      B'`"),
+            ("Run ``a \nb`` first", "Run ``a  b`` first"),
+            ("Mixed `a``  \nb` end", "Mixed `a``   b` end"),
+            ("Set the  \n   limit", "Set the limit"),
+            ("Escaped \\`a  \nb`", "Escaped \\`a b`"),
+        )
+        for written, path in cases:
+            with self.subTest(written):
+                title, chunks = ingest.chunk_page(f"# Guide\n\n{written}\n-----\n\nThe value is required.\n", "", 6000)
+                text = ingest.render_chunk(title, chunks[0].label, "https://docs.example/g", chunks[0].body)
+                self.assertEqual(section_of(text, "The value is required.", title), f"Guide > {path}")
+
     def test_only_a_paragraph_takes_a_setext_underline(self) -> None:
         # Under a quote, a list, code, a table or an HTML block, `---` and `===` are a rule or text: no heading, and
         # every source line stays in the write.

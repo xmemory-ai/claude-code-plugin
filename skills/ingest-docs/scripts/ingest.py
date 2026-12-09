@@ -935,10 +935,29 @@ class Block:
 
 def source_heading(raw: str) -> str:
     """A heading's text as written, so inline code and the like (`` `GET /projects/<project-id>` ``) stay whole, inner
-    spaces included; only a trailing anchor (`{#id}`), a pilcrow and invisible marks go, and the lines of a heading
-    written over several are joined by a space."""
-    text = " ".join(line.strip() for line in INVISIBLE.sub("", raw).split("\n"))
-    return re.sub(r"\{#[^}]*\}\s*$", "", re.sub(r"\s*\u00b6\s*$", "", text)).strip()
+    spaces included; only a trailing anchor (`{#id}`), a pilcrow and invisible marks go.
+    The lines of a heading written over several are joined as the parser reads them: inside inline code (`code_spans`)
+    a line's end is a space beside the spaces around it, the next line's indent included, and elsewhere the spaces
+    around a line's end go and it is one."""
+    text = INVISIBLE.sub("", raw)
+    spans = code_spans(text)
+    parts: list[str] = []
+    indent = False
+    for at, char in enumerate(text):
+        if indent and char in " \t":
+            continue
+        indent = False
+        if char != "\n":
+            parts.append(char)
+        elif any(start < at < end for start, end in spans):
+            parts.append(" ")
+        else:
+            while parts and parts[-1] in " \t":
+                parts.pop()
+            parts.append(" ")
+            indent = True
+    joined = "".join(parts)
+    return re.sub(r"\{#[^}]*\}\s*$", "", re.sub(r"\s*\u00b6\s*$", "", joined)).strip()
 
 
 def clean_heading(raw: str) -> str:
