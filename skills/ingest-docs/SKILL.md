@@ -457,9 +457,12 @@ Check, and say what you see:
 - **`came out without its key`** — a keyed object was extracted without a key value; the server
   refuses such a write (`refused`, below). Fix the key or the description that should fill it.
 - **`refused`** — nothing of that write was stored: a record extracted from the chunk leaves out a
-  key part, is a new record without a required field that has no default, or would clear a
-  required field with no later change in the write giving it a value again or deleting the
-  record (an update that leaves a required field out keeps the stored value). The report
+  key part, is a new record left without a usable value for a required field once its declared
+  defaults and the write's changes are applied, or would clear a required field with no later
+  change in the write giving it a value again or deleting the record (an update that leaves a
+  required field out keeps the stored value; a null, or a blank that is not one of the field's
+  allowed values, is no value, whether the write gives it or the schema declares it as the
+  default). The report
   lists the chunk under
   `refused` with the server's message, which gives a line with its fix for each of up to 20
   incomplete records, and those records under `records_to_fix` (up to 100 a write, with
@@ -553,9 +556,12 @@ the Console shows what the run used.
   manifest, as after a `prepare` that stopped before it finished, is not sent; once `prepare` runs
   again, it is written or held like any other chunk.
 - **`refused`** — nothing of that write was stored: a record extracted from the chunk leaves out a
-  key part, is a new record without a required field that has no default, or would clear a
-  required field with no later change in the write giving it a value again or deleting the
-  record (an update that leaves a required field out keeps the stored value). The report
+  key part, is a new record left without a usable value for a required field once its declared
+  defaults and the write's changes are applied, or would clear a required field with no later
+  change in the write giving it a value again or deleting the record (an update that leaves a
+  required field out keeps the stored value; a null, or a blank that is not one of the field's
+  allowed values, is no value, whether the write gives it or the schema declares it as the
+  default). The report
   lists them under
   `refused`, including those held from earlier runs, with the server's message (a line with its
   fix for each of up to 20 incomplete records) and those records under `records_to_fix`; it lists

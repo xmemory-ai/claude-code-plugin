@@ -47,8 +47,11 @@ answering questions from what was saved earlier.
 
 Each record a write names is identified by its key fields (each object's `primary_key` in
 `get_instance_schema`; check it before writing a record of a type you have not written yet). State
-all of them, and for a new record every required field that has no
-default; a write may not clear a required field. A write that breaks this is refused whole and
+all of them, and for a new record a usable value for each required field, unless its declared
+default gives one; an update may leave a required field out, but not clear one unless a later
+change in the write gives it a value again or deletes the record. A null, or a blank that is not
+one of the field's allowed values, is no value, whether the write gives it or the schema declares
+it as the default. A write that breaks this is refused whole and
 nothing of it is stored (a drop-mode scoped write leaves out a record its scope does not name; the
 rest of the write must still meet these rules, or all of it is refused):
 `write` answers with status `rejected`, an `error` that gives a line with
