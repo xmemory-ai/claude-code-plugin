@@ -2204,6 +2204,41 @@ class WriteLoopTests(unittest.TestCase):
         self.assertFalse({row["id"] for row in new} & {row["id"] for row in old})
         return old, new
 
+    def test_mark_stored_records_only_the_earlier_writes_a_check_named(self) -> None:
+        # Every earlier write of a page that may have landed is listed by its id on each chunk it holds, and
+        # --mark-stored records only the ones named: a chunk of the page named in their place records none and lists
+        # them, and the page stays held, listing those left, until each is settled.
+        old, new = self.upgraded_beta("sending")
+        beta = ",".join(row["id"] for row in new)
+        earlier = [row["id"] for row in old]
+        self.assertGreater(len(earlier), 2)
+
+        def stored() -> set[str]:
+            rows = ingest.read_jsonl(Path(self.run_dir, "state.jsonl"))
+            return {r["chunk"] for r in rows if r["status"] == "completed"} & set(earlier)
+
+        def mark(ids: str) -> tuple[int, dict]:
+            return run_main(["write", "--run", self.run_dir, "--instance", INSTANCE, "--chunks", ids, "--mark-stored"])
+
+        _, report = self.write("--chunks", beta)
+        self.assertEqual([e.get("earlier_writes") for e in report["unknown"]], [earlier] * len(new))
+        code, marked = mark(new[0]["id"])
+        self.assertEqual((code, marked["marked_stored"], stored()), (1, [], set()))
+        self.assertEqual(marked["earlier_writes_to_name"],
+                         [{"chunk": new[0]["id"], "instance": INSTANCE, "earlier_writes": earlier}])
+        code, marked = mark(earlier[0])
+        marked_ids = [m["chunk"] for m in marked["marked_stored"]]
+        self.assertEqual((code, marked_ids, stored()), (0, earlier[:1], {earlier[0]}))
+        _, report = self.write("--chunks", beta)
+        self.assertEqual((report["instances"][INSTANCE]["unknown"], self.calls("--no-wait")), (len(new), 0))
+        self.assertEqual([e.get("earlier_writes") for e in report["unknown"]], [earlier[1:]] * len(new))
+        self.assertEqual(mark(",".join(earlier[1:]))[0], 0)
+        code, report = self.write("--chunks", beta)
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, len(new)))
+        code, refused = mark(earlier[0])
+        self.assertEqual(code, 2)
+        self.assertIn(earlier[0], refused["error"])
+
     def polled(self) -> set[str]:
         """The write ids the fake was asked the status of."""
         lines = (self.state / "calls.jsonl").read_text().splitlines() if (self.state / "calls.jsonl").exists() else []
@@ -2240,10 +2275,10 @@ class WriteLoopTests(unittest.TestCase):
                 self.tearDown()
 
     def test_a_write_that_may_have_landed_under_an_id_a_later_prepare_replaced_holds_until_a_check(self) -> None:
-        # One that cannot be followed, sent with no id back, holds every chunk of its page as unknown: --mark-stored on
-        # a chunk of the page records each such earlier write of the page as stored, under its own id, and
-        # --resend-unknown sends the page's chunks at once. `status` counts the page the same way, and once either has
-        # settled it, a later write sends nothing more.
+        # One that cannot be followed, sent with no id back, holds every chunk of its page as unknown: --mark-stored
+        # naming each such earlier write of the page by its own id, as the report lists them, records each as stored,
+        # and --resend-unknown sends the page's chunks at once.
+        # `status` counts the page the same way, and once either has settled it, a later write sends nothing more.
         for then in ("--mark-stored", "--resend-unknown"):
             with self.subTest(then=then):
                 self.setUp()
@@ -2255,9 +2290,11 @@ class WriteLoopTests(unittest.TestCase):
                 _, status = run_main(["status", "--run", self.run_dir])
                 self.assertEqual(status["instances"][INSTANCE]["unknown"], len(new))
                 if then == "--mark-stored":
+                    earlier = report["unknown"][0].get("earlier_writes")
+                    self.assertEqual(earlier, [row["id"] for row in old])
                     code, marked = run_main(["write", "--run", self.run_dir, "--instance", INSTANCE, "--chunks",
-                                             new[0]["id"], "--mark-stored"])
-                    self.assertEqual((code, len(marked["marked_stored"])), (0, 1))
+                                             ",".join(earlier or []), "--mark-stored"])
+                    self.assertEqual((code, len(marked["marked_stored"])), (0, len(old)))
                     rows = ingest.read_jsonl(Path(self.run_dir, "state.jsonl"))
                     self.assertEqual({r["chunk"] for r in rows if r["status"] == "completed"},
                                      {row["id"] for row in old})
