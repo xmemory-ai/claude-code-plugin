@@ -2146,7 +2146,7 @@ class WriteLoopTests(unittest.TestCase):
         _, status = run_main(["status", "--run", self.run_dir])
         self.assertEqual(status["instances"][INSTANCE]["held_cut_changed"], len(held))
 
-    def kept_beside_dropped(self, dropped_status: str) -> tuple[dict[str, Any], str]:
+    def kept_beside_dropped(self, dropped_status: str) -> tuple[dict, str]:
         """One chunk of a page queued with its id, then another chunk of the page sent with no id back (`sending`), or
         queued with an id too old to look up by the next write (`pending`); a refresh then drops the second and keeps
         the first, its text unchanged: (the kept chunk, its write's id)."""
