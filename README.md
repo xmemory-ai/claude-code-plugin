@@ -322,11 +322,16 @@ without it.
 | `admin_list_clusters`, `admin_get_cluster` | Cluster observability. |
 | `admin_generate_schema` | LLM: generate a fresh schema from a description. |
 | `admin_enhance_schema` | LLM: improve an existing schema. |
-| `admin_validate_yaml_schema`, `admin_convert_json_schema` | Validate an XMD schema; convert a JSON Schema to XMD. |
+| `admin_validate_yaml_schema` | Validate an XMD schema. |
 | `admin_get_setup_instructions` | How to connect an instance on an agent surface. |
 | `admin_list_instance_memberships`, `admin_edit_instance_memberships` | List and edit which clusters an instance belongs to. |
 | `admin_list_api_keys`, `admin_get_api_key` | Inspect your API keys' metadata and role assignments; never a secret. |
 | `admin_list_mintable_roles`, `admin_create_api_key` | Create a key no wider than this one, bound to one cluster; list the roles it may have first. Refused on an entry authorized on xmemory's page; `xmemcli org create key` does the same. |
+
+Schemas are sent as XMD only. To convert a JSON Schema, run
+`xmemcli xmd convert <file> --key TYPE=FIELD -o <new-file>.yml` (xmemcli 3.0.0 or later)
+offline, stating each object type's key, then send the XMD it writes. Pick an output path that
+does not exist yet: without `-o` it writes next to the input under the same name with `.yml`.
 
 ## Support & legal
 
