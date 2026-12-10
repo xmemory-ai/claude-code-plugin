@@ -1746,6 +1746,32 @@ class HtmlTests(unittest.TestCase):
         self.assertIn("## Limits\n", markdown)
         self.assertEqual((repeated, [chunk.repeated for chunk in chunks]), ([], [False] * len(chunks)))
 
+    def test_heading_syntax_an_html_page_writes_as_text_stays_text(self) -> None:
+        # Text a page writes that reads like a heading in Markdown (`## Other`, or a line of `=` or `-` under a line
+        # break) is text in the page: it stays text in the Markdown, so it opens no section the page does not hold.
+        document = (
+            "<html><body><main><h1>API</h1><h2>Limits</h2><p>" + "Every plan has limits. " * 12 + "</p>"
+            "<p>## Other</p><p>Other<br>===</p><p>Third<br>---</p><p>The limit is 5.</p></main></body></html>"
+        )
+        markdown, _ = ingest.html_to_markdown(document)
+        headings = [t.tag for t in ingest.markdown_parser().parse(markdown) if t.type == "heading_open"]
+        self.assertEqual(headings, ["h1", "h2"], markdown)
+        for text in ("## Other", "Other", "===", "Third", "---"):
+            self.assertIn(text, markdown.replace("\\", ""))
+
+    def test_a_heading_inside_a_table_cell_holds_its_section(self) -> None:
+        # Markdown has no heading inside a table cell: one the page writes there stays a heading element, so the
+        # section that holds it is held as one whose headings the path line cannot name, never sent under one path.
+        document = (
+            "<html><body><main><h1>API</h1><h2>Limits</h2><p>" + "Every plan has limits. " * 12 + "</p>"
+            "<table><tr><th>Device</th><th>Limit</th></tr><tr><td><h3>Mobile</h3></td><td>5</td></tr>"
+            "<tr><td><h3>Desktop</h3></td><td>9</td></tr></table></main></body></html>"
+        )
+        markdown, _ = ingest.html_to_markdown(document)
+        repeated: list[str] = []
+        _, chunks = ingest.chunk_page(markdown, "", 6000, repeated=repeated)
+        self.assertEqual((repeated, [chunk.repeated for chunk in chunks]), (["API > Limits"], [True]), markdown)
+
     def test_a_page_whose_content_is_marked_by_role_drops_its_chrome(self) -> None:
         document = (
             '<body><div class="related" role="navigation"><ul><li>index<li>modules</ul></div>'

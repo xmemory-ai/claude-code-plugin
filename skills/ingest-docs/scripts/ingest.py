@@ -504,13 +504,26 @@ def html_to_markdown(document: str) -> tuple[str, str]:
             element.decompose()
     for anchor in main.find_all("a", class_="headerlink"):
         anchor.decompose()
+    # Markdown has no heading inside a table cell: one the page writes there stays a heading element in the cell, which
+    # holds its section (`html_heading`), rather than becoming the cell's text under the section around the table.
+    for heading in main.find_all(re.compile(r"^h[1-6]$")):
+        if heading.find_parent(["td", "th"]) is not None:
+            heading["data-heading"] = heading.name
+            heading.name = "cellheading"
     class Converter(MarkdownConverter):  # type: ignore[misc, valid-type]
         """markdownify, with `|` escaped inside table cells so `string | null` stays one cell."""
 
         def escape(self, text: str, *args: Any, **kwargs: Any) -> str:
             # Text the page escapes (`&lt;h2&gt;`) stays text: a `<` that would open a tag or a comment is escaped, so
-            # the Markdown opens no element the page does not hold. Code keeps its text as written.
-            return TAG_OPENING.sub(r"\\<", super().escape(text, *args, **kwargs))
+            # the Markdown opens no element the page does not hold, and text that would read as a heading (`## Other`,
+            # or a line of `=` or `-` under a line break) is escaped, so it opens no section the page does not hold.
+            # Code keeps its text as written.
+            escaped = TAG_OPENING.sub(r"\\<", super().escape(text, *args, **kwargs))
+            return HEADING_LOOKALIKE.sub(r"\1\\\2", escaped)
+
+        def convert_cellheading(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            tag = el.get("data-heading", "h2")
+            return f"<{tag}>{text.strip()}</{tag}>"
 
         def convert_td(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
             return super().convert_td(el, text.replace("|", "\\|"), *args, **kwargs)
@@ -993,6 +1006,10 @@ def markdown_parser() -> Any:
 BLOCK_KINDS = {"heading_open": "heading", "fence": "fence", "code_block": "code", "table_open": "table"}
 PRE_BLOCK = re.compile(r"\s*<pre[\s>]", re.I)
 
+
+# Text of a page that Markdown would read as a heading: an ATX opener at a line's start, or a line of `=` or `-` alone,
+# which underlines the line before it.
+HEADING_LOOKALIKE = re.compile(r"^([ \t]*)(#{1,6}(?=[ \t]|$)|[=-]+[ \t]*$)", re.M)
 
 # Elements whose content a browser reads as text up to their end tag, never as markup.
 INERT_ELEMENTS = frozenset({"script", "style", "textarea", "title"})
