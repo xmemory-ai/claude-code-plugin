@@ -222,8 +222,9 @@ before acknowledging a `write --all`), and
 as one ([Keys](#keys-settle-them-in-the-pilot)); the report shows 20 of them, and the file
 `shared_sources_file` lists every one with every page. Report `sections_a_cut_would_change` too: sections
 too long for one chunk whose cut would change what the parser reads in them (a table's rows, inline
-code, a code block or a heading, as with code inside a list inside a quote, or text read as a heading
-once a cut starts a line with it); `write` holds every chunk of such a
+code, a code block or a heading, by its text and whether a list or a quote holds it, as with code inside
+a list inside a quote, text read as a heading once a cut starts a line with it, or a list item's heading
+a cut leaves outside the item); `write` holds every chunk of such a
 section under `held_cut_changed`, below (the report shows 20, with
 `sections_a_cut_would_change_count`). Leave `--max-chars` alone unless the pilot gives a reason.
 

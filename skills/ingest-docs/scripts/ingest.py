@@ -97,8 +97,9 @@ REPEATED_PATH_NEXT = (
 # What to do about a chunk held for a size cut that changes its section; the report carries it when there is one.
 CUT_CHANGED_NEXT = (
     "these chunks are parts of a section too long for one chunk, and cutting it changes what the parser reads in it "
-    "(a table's rows, inline code, a code block or a heading, as for code inside a list inside a quote, or text read "
-    "as a heading once a cut starts a line with it): sent, they would store that content changed. Split the section "
+    "(a table's rows, inline code, a code block or a heading, as for code inside a list inside a quote, text read as "
+    "a heading once a cut starts a line with it, or a list item's heading a cut leaves outside the item): sent, they "
+    "would store that content changed. Split the section "
     "on its page under headings of its own, or raise --max-chars so it fits one chunk, then prepare again; no flag "
     "releases them as they are"
 )
@@ -1472,7 +1473,8 @@ def split_unit(unit: Unit, max_chars: int) -> list[Unit]:
         return [unit]
     parts = pack_blocks(unit.blocks, max_chars)
     # Each part is read back as it is sent: a cut that leaves the parser reading other table rows, inline code, code or
-    # headings in the parts than in the section holds every part (`Unit.cut_changed`) rather than send it changed.
+    # headings (a list item's heading left outside the item included) in the parts than in the section holds every part
+    # (`Unit.cut_changed`) rather than send it changed.
     changed = reads_otherwise(unit.blocks, parts, code_cut=True)
     if len(parts) == 1:
         return [Unit(unit.path, parts[0], cut_changed=changed)]
@@ -1781,7 +1783,7 @@ def line_code_spans(lines: list[str], apart: set[int], opening: set[int]) -> dic
     return spans
 
 
-ParsedValues = tuple[list[tuple[str, ...]], set[tuple[str, ...]], list[str], list[str], list[tuple[str, str]]]
+ParsedValues = tuple[list[tuple[str, ...]], set[tuple[str, ...]], list[str], list[str], list[tuple[str, str, bool]]]
 
 
 # An HTML `<pre>` element opening: code the parser leaves as raw HTML.
@@ -1791,21 +1793,22 @@ PRE_TAG = re.compile(r"<pre[\s>]", re.IGNORECASE)
 def parsed_values(text: str) -> ParsedValues:
     """What the parser reads in ``text`` that a cut must leave as it is: its tables' body rows in order, their header
     rows, the inline code outside them, its code blocks, an HTML `<pre>` block among them, each by content and
-    ending in a line break, as a fence the page leaves open at its end is read too, and its headings by tag and text,
-    so text a cut would start a line with is still read as text, never as a heading the page does not hold.
+    ending in a line break, as a fence the page leaves open at its end is read too, and its headings by tag, text and
+    whether a list or a quote holds them, so text a cut would start a line with is still read as text, and a heading
+    a list item holds stays in it, never a heading of the page that the page does not hold.
     A header row's inline code is its header's: each part of a table cut by size repeats the header."""
     body: list[tuple[str, ...]] = []
     head: set[tuple[str, ...]] = set()
     spans: list[str] = []
     code: list[str] = []
-    headings: list[tuple[str, str]] = []
+    headings: list[tuple[str, str, bool]] = []
     in_head = False
     row: list[str] | None = None
     tokens = markdown_parser().parse(text)
     for n, token in enumerate(tokens):
         if token.type == "heading_open":
             # A heading's text is the inline token right after its opening one.
-            headings.append((token.tag, tokens[n + 1].content))
+            headings.append((token.tag, tokens[n + 1].content, token.level > 0))
         elif token.type in ("thead_open", "thead_close"):
             in_head = token.type == "thead_open"
         elif token.type == "tr_open":
@@ -1922,8 +1925,8 @@ def cut_at_quoted_lines(block: Block) -> list[Block]:
         pieces.append(replace(block, text=text, code=code, tables=tables, items=items))
     # The pieces are read back as each is sent (`join_blocks`): a cut that would change what the parser reads as a
     # table's cells, inline code, a code block or a heading (a table that a piece leaves out of the lists and quotes
-    # holding it, a backtick inside raw HTML taken to open code, heading syntax a piece would start a line with) is not
-    # made, and the section's path line follows the whole block.
+    # holding it, a backtick inside raw HTML taken to open code, heading syntax a piece would start a line with, a list
+    # item's heading a piece leaves outside the item) is not made, and the section's path line follows the whole block.
     if reads_otherwise([block], [[piece] for piece in pieces]):
         return [block]
     return pieces
