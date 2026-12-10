@@ -2266,6 +2266,45 @@ class WriteLoopTests(unittest.TestCase):
         self.assertFalse({row["id"] for row in new} & {row["id"] for row in old})
         return old, new
 
+    def upgraded_pages(self, parts: dict[str, int]) -> dict[str, tuple[list[str], list[str]]]:
+        """Each page named in *parts* in that many sections, a chunk each, under ids an earlier release gave them, each
+        with a write that release logged (no source on the row) sent with no id back, then prepared by this release,
+        which names the pages' chunks otherwise: per page, (the earlier chunk ids, the new ones)."""
+        for name, count in parts.items():
+            sections = {f"Part {n}": f"Part {n} allows {n} seats. " * 12 for n in range(1, count + 1)}
+            (self.docs / f"{name}.md").write_text(page(name.title(), sections))
+        run_main(["prepare", "--run", self.run_dir, "--max-chars", "500"])
+        manifest = Path(self.run_dir, "manifest.jsonl")
+        rows = ingest.read_jsonl(manifest)
+        old: dict[str, list[str]] = {}
+        for row in rows:
+            name = next((name for name in parts if name in row["url"]), None)
+            if name is None:
+                continue
+            earlier = f"{name}-earlier{len(old.setdefault(name, []))}"
+            os.replace(Path(self.run_dir, row["file"]), Path(self.run_dir, "chunks", f"{earlier}.md"))
+            row.update(id=earlier, file=f"chunks/{earlier}.md")
+            row.pop("repeated", None)
+            old[name].append(earlier)
+        ingest.write_jsonl(manifest, rows)
+        ingest.append_log(Path(self.run_dir, "state.jsonl"), [
+            {"at": "then", "instance": INSTANCE, "chunk": row["id"], "hash": row["hash"], "status": "sending"}
+            for row in rows if "-earlier" in row["id"]
+        ])
+        run_main(["prepare", "--run", self.run_dir, "--max-chars", "500"])
+        new = ingest.read_jsonl(manifest)
+        return {name: (ids, [row["id"] for row in new if name in row["url"]]) for name, ids in old.items()}
+
+    def test_a_page_cut_into_many_held_chunks_hides_no_other_page_s_earlier_writes(self) -> None:
+        # The unknown writes of a page's earlier chunk ids hold each of its new chunks: the report lists them once per
+        # instance and page, with how many chunks they hold, so the writes of every page held are there to check.
+        pages = self.upgraded_pages({"beta": 51, "gamma": 1})
+        self.assertGreater(len(pages["beta"][1]), 50)
+        _, report = self.write("--chunks", ",".join(chunk for _, new in pages.values() for chunk in new))
+        listed = {tuple(entry["earlier_writes"]): entry.get("chunks_held") for entry in report["unknown"]}
+        self.assertEqual(listed, {tuple(old): len(new) for old, new in pages.values()})
+        self.assertEqual(report["unknown_count"], 2)
+
     def test_mark_stored_records_only_the_earlier_writes_a_check_named(self) -> None:
         # Every earlier write of a page that may have landed is listed by its id on each chunk it holds, and
         # --mark-stored records only the ones named: a chunk of the page named in their place records none and lists
@@ -2283,7 +2322,9 @@ class WriteLoopTests(unittest.TestCase):
             return run_main(["write", "--run", self.run_dir, "--instance", INSTANCE, "--chunks", ids, "--mark-stored"])
 
         _, report = self.write("--chunks", beta)
-        self.assertEqual([e.get("earlier_writes") for e in report["unknown"]], [earlier] * len(new))
+        self.assertEqual(
+            [(e.get("earlier_writes"), e.get("chunks_held")) for e in report["unknown"]], [(earlier, len(new))]
+        )
         code, marked = mark(new[0]["id"])
         self.assertEqual((code, marked["marked_stored"], stored()), (1, [], set()))
         self.assertEqual(marked["earlier_writes_to_name"],
@@ -2293,7 +2334,9 @@ class WriteLoopTests(unittest.TestCase):
         self.assertEqual((code, marked_ids, stored()), (0, earlier[:1], {earlier[0]}))
         _, report = self.write("--chunks", beta)
         self.assertEqual((report["instances"][INSTANCE]["unknown"], self.calls("--no-wait")), (len(new), 0))
-        self.assertEqual([e.get("earlier_writes") for e in report["unknown"]], [earlier[1:]] * len(new))
+        self.assertEqual(
+            [(e.get("earlier_writes"), e.get("chunks_held")) for e in report["unknown"]], [(earlier[1:], len(new))]
+        )
         self.assertEqual(mark(",".join(earlier[1:]))[0], 0)
         code, report = self.write("--chunks", beta)
         self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, len(new)))
@@ -3390,7 +3433,8 @@ class WriteLoopTests(unittest.TestCase):
         manifest = ingest.read_jsonl(Path(self.run_dir, "manifest.jsonl"))[:2]
         rows = []
         for chunk, earlier_id in zip(manifest, ("w-expired", None)):
-            sent = {"at": "then", "instance": INSTANCE, "chunk": chunk["id"], "hash": chunk["hash"], "url": chunk["url"]}
+            sent = {"at": "then", "instance": INSTANCE, "chunk": chunk["id"], "hash": chunk["hash"],
+                    "url": chunk["url"]}
             rows.append({**sent, "status": "sending"})
             if earlier_id:
                 rows.append({**sent, "status": "unknown", "write_id": earlier_id, "error": "status expired"})
