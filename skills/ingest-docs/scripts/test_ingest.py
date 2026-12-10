@@ -1387,6 +1387,10 @@ class ChunkingTests(unittest.TestCase):
             "in an attribute's value": '<div title="<h2>Old</h2>">\nThe limit is 5.\n</div>',
             "in a textarea block": "<textarea>\n<h2>Example</h2>\n</textarea>\n\nThe limit is 5.",
             "in an inline textarea": "Type <textarea><h2>Example</h2></textarea> here. The limit is 5.",
+            "in an iframe": "<iframe>\n<h2>Example</h2>\n</iframe>\n\nThe limit is 5.",
+            "in an xmp block": "<xmp>\n<h2>Example</h2>\n</xmp>\n\nThe limit is 5.",
+            "in an inline xmp": "Type <xmp><h2>Example</h2></xmp> here. The limit is 5.",
+            "in a noembed block": "<noembed>\n<h2>Example</h2>\n</noembed>\n\nThe limit is 5.",
         }
         held = {
             "after a comment": "<!-- note -->\n<h2>Mobile</h2>\n\nThe limit is 5.",

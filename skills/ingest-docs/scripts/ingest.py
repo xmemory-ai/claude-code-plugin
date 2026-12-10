@@ -1012,7 +1012,7 @@ PRE_BLOCK = re.compile(r"\s*<pre[\s>]", re.I)
 HEADING_LOOKALIKE = re.compile(r"^([ \t]*)(#{1,6}(?=[ \t]|$)|[=-]+[ \t]*$)", re.M)
 
 # Elements whose content a browser reads as text up to their end tag, never as markup.
-INERT_ELEMENTS = frozenset({"script", "style", "textarea", "title"})
+INERT_ELEMENTS = frozenset({"iframe", "noembed", "noframes", "script", "style", "textarea", "title", "xmp"})
 
 
 class HeadingFinder(HTMLParser):
