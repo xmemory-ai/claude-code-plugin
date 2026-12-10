@@ -511,6 +511,11 @@ def html_to_markdown(document: str) -> tuple[str, str]:
             element.decompose()
     for anchor in main.find_all("a", class_="headerlink"):
         anchor.decompose()
+    # A browser shows an element named like a heading beyond the six HTML defines (`<h0>`, `<h7>`) as its text alone,
+    # where markdownify would write a heading: it is its text alone here too.
+    for element in main.find_all(re.compile(r"^h\d+$")):
+        if not re.fullmatch(r"h[1-6]", element.name):
+            element.unwrap()
     # Markdown has no heading inside a table cell: one the page writes there stays a heading element in the cell, which
     # holds its section (`html_headings`), rather than becoming the cell's text under the section around the table. It
     # is carried through the conversion as a `cellheading` element; one the page itself names so is its text alone.
