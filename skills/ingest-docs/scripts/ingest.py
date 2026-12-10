@@ -59,6 +59,7 @@ import urllib.request
 from collections.abc import Callable, Container, Iterable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -475,6 +476,10 @@ def tidy_prose(markdown: str) -> str:
     return "\n".join(out).strip()
 
 
+# A `<` that opens a tag, an end tag, a comment or a declaration in HTML.
+TAG_OPENING = re.compile(r"<(?=[A-Za-z/!?])")
+
+
 def html_to_markdown(document: str) -> tuple[str, str]:
     """Convert an HTML page to Markdown, keeping the main content: (markdown, <title>).
 
@@ -501,6 +506,11 @@ def html_to_markdown(document: str) -> tuple[str, str]:
         anchor.decompose()
     class Converter(MarkdownConverter):  # type: ignore[misc, valid-type]
         """markdownify, with `|` escaped inside table cells so `string | null` stays one cell."""
+
+        def escape(self, text: str, *args: Any, **kwargs: Any) -> str:
+            # Text the page escapes (`&lt;h2&gt;`) stays text: a `<` that would open a tag or a comment is escaped, so
+            # the Markdown opens no element the page does not hold. Code keeps its text as written.
+            return TAG_OPENING.sub(r"\\<", super().escape(text, *args, **kwargs))
 
         def convert_td(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
             return super().convert_td(el, text.replace("|", "\\|"), *args, **kwargs)
@@ -984,17 +994,48 @@ BLOCK_KINDS = {"heading_open": "heading", "fence": "fence", "code_block": "code"
 PRE_BLOCK = re.compile(r"\s*<pre[\s>]", re.I)
 
 
-# An HTML heading element opening (`<h2>`, `<H3 class="x">`), in an HTML block or inline in text.
-HTML_HEADING = re.compile(r"<h[1-6][\s/>]", re.IGNORECASE)
+# Elements whose content a browser reads as text up to their end tag, never as markup.
+INERT_ELEMENTS = frozenset({"script", "style", "textarea", "title"})
+
+
+class HeadingFinder(HTMLParser):
+    """Whether HTML opens a heading element (`<h2>`, `<H3 class="x">`) as a browser reads its markup: a heading tag
+    in a comment, an attribute's value or the text of an inert element (INERT_ELEMENTS) opens none."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.inert = ""
+        self.found = False
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        if self.inert:
+            return
+        if tag in INERT_ELEMENTS:
+            self.inert = tag
+        elif re.fullmatch(r"h[1-6]", tag):
+            self.found = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == self.inert:
+            self.inert = ""
+
+
+def opens_heading(markup: str) -> bool:
+    finder = HeadingFinder()
+    finder.feed(markup)
+    finder.close()
+    return finder.found
 
 
 def html_heading(token: Any) -> bool:
     """Whether ``token`` is raw HTML holding a heading element, which renders as a heading but opens no section of
-    the page's path; a tag in code is code, not HTML."""
+    the page's path; a tag in code is code, not HTML. A paragraph's inline HTML is read in order, so a heading tag
+    inside an inline textarea is its text."""
     if token.type == "html_block":
-        return bool(HTML_HEADING.search(token.content))
+        return opens_heading(token.content)
     children = (token.children or []) if token.type == "inline" else []
-    return any(child.type == "html_inline" and HTML_HEADING.match(child.content) for child in children)
+    inline = [child.content for child in children if child.type == "html_inline"]
+    return bool(inline) and opens_heading("".join(inline))
 
 
 def code_kind(token: Any) -> str:
