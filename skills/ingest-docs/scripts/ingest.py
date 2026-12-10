@@ -3565,7 +3565,9 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
                     else row.get("error") or f"{MAY_HAVE_LANDED}: the run stopped while this write was being sent"
                 )
                 # Writes of the page under earlier ids hold each of its chunks: they are listed once per instance and
-                # page, with how many chunks they hold, so a page cut into many chunks hides no other page's writes.
+                # set of earlier writes, with how many chunks they hold, so a page cut into many chunks hides no other
+                # page's writes; a page whose chunks are held by different sets (a chunk that kept its id and was sent
+                # after some of them) is listed once per set.
                 page_key = (instance, tuple(earlier_writes))
                 if not earlier_writes:
                     held.append({"chunk": chunk["id"], "instance": instance, "error": reason})

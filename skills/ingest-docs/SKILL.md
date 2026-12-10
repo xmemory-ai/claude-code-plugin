@@ -621,8 +621,10 @@ the Console shows what the run used.
   The report lists each under `unknown` with its chunk and reason, including those held back
   from earlier runs (`unknown_count` says how many there are; past the first 50, a write naming
   some with `--chunks` lists theirs). Writes of a page under chunk ids a later `prepare` replaced
-  hold each of its chunks, and are listed once per page: every one of them under
-  `earlier_writes`, with the number of chunks they hold (`chunks_held`). Check each, and name
+  hold each of its chunks, and are listed once per instance and set of earlier writes: every one
+  of them under `earlier_writes`, with the number of chunks they hold (`chunks_held`); a page
+  whose chunks are held by different sets (a chunk that kept its id and was sent after some of
+  them) is listed once per set. Check each, and name
   the ones found by those ids (`--chunks earlier0,earlier1`), never a chunk, since naming a chunk
   records none of them and lists them under `earlier_writes_to_name`; the page stays held until
   each is settled. [Check whether each landed](#checking-what-is-stored), and settle it:
