@@ -40,6 +40,7 @@ import functools
 import hashlib
 import html
 import http.client
+import itertools
 import json
 import math
 import os
@@ -1026,41 +1027,68 @@ INERT_ELEMENTS = frozenset({"iframe", "noembed", "noframes", "script", "style", 
 
 
 class HeadingFinder(HTMLParser):
-    """Whether HTML opens a heading element (`<h2>`, `<H3 class="x">`) as a browser reads its markup: a heading tag
-    in a comment, an attribute's value or the text of an inert element (INERT_ELEMENTS) opens none."""
+    """Where HTML opens a heading element (`<h2>`, `<H3 class="x">`) as a browser reads its markup, by each tag's
+    offset in ``text``: a heading tag in a comment, an attribute's value or the text of an inert element
+    (INERT_ELEMENTS) opens none. ``text`` is read in one call, so every Python release reads all of it at once."""
 
-    def __init__(self) -> None:
+    def __init__(self, text: str) -> None:
         super().__init__(convert_charrefs=True)
-        self.found = False
+        self.text = text
+        self.line_starts = [0, *(match.end() for match in re.finditer("\n", text))]
+        self.headings: list[int] = []
+        self.inert_at = 0
+        self.feed(text)
+
+    def position(self) -> int:
+        line, column = self.getpos()
+        return self.line_starts[line - 1] + column
 
     def handle_starttag(self, tag: str, attrs: Any) -> None:
         if tag in INERT_ELEMENTS:
             # Its text is read as raw text up to its end tag, a comment opener in it included, as a browser reads it,
             # on every Python release (the parser's own list of such elements differs between them).
+            self.inert_at = self.position()
             self.set_cdata_mode(tag)
         elif re.fullmatch(r"h[1-6]", tag):
-            self.found = True
+            self.headings.append(self.position())
+
+    def left_open(self) -> int | None:
+        """The offset of what ``text`` opens and never closes (an inert element, a comment or a tag), or None."""
+        if self.cdata_elem is not None:
+            return self.inert_at
+        return len(self.text) - len(self.rawdata) if self.rawdata else None
 
 
 def html_headings(tokens: list[Any]) -> set[int]:
     """The tokens, by `id`, that are raw HTML holding a heading element, which renders as a heading but opens no
     section of the page's path; a tag in code is code, not HTML. The page's raw HTML is read in order by one reader,
     so an inert element's text runs on to its end tag across the blank lines that cut it into several blocks, and a
-    heading tag inside an inline textarea is its text."""
-    finder = HeadingFinder()
+    heading tag inside an inline textarea is its text. An inert element, a comment or a tag the page never closes
+    (prose naming `<textarea>` or `<script>`) carries nothing past the HTML that opens it: the rest is read again
+    without it."""
+    fragments = [
+        (id(token), fragment)
+        for token in tokens
+        for fragment in (
+            [token.content]
+            if token.type == "html_block"
+            else [child.content for child in token.children or [] if child.type == "html_inline"]
+            if token.type == "inline"
+            else []
+        )
+    ]
     found: set[int] = set()
-    for token in tokens:
-        if token.type == "html_block":
-            fragments = [token.content]
-        elif token.type == "inline":
-            fragments = [child.content for child in token.children or [] if child.type == "html_inline"]
-        else:
-            continue
-        for fragment in fragments:
-            finder.found = False
-            finder.feed(fragment)
-            if finder.found:
-                found.add(id(token))
+    start = 0
+    while start < len(fragments):
+        rest = fragments[start:]
+        # Where each fragment ends in the HTML read: a tag is in the first fragment that ends past its offset.
+        ends = list(itertools.accumulate(len(fragment) for _, fragment in rest))
+        finder = HeadingFinder("".join(fragment for _, fragment in rest))
+        found.update(rest[bisect.bisect_right(ends, at)][0] for at in finder.headings)
+        opened = finder.left_open()
+        if opened is None:
+            break
+        start += bisect.bisect_right(ends, opened) + 1
     return found
 
 

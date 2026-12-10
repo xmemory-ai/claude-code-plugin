@@ -1396,7 +1396,8 @@ class ChunkingTests(unittest.TestCase):
         # A heading tag is one only where a browser reads it as markup: never in a comment, an attribute's value or the
         # text of an element that holds none (a textarea), so such a section is written as on main. Such an element's
         # text runs to its end tag across the blank lines that cut the page's HTML into several blocks, and a comment
-        # opener in it is its text too. A real heading beside them still holds the section.
+        # opener in it is its text too. A real heading beside them still holds the section, one after such an element
+        # or a comment the page never closes too (prose naming a tag), as either carries nothing past its own HTML.
         kept = {
             "in an HTML comment": "<!-- <h2>Archived</h2> -->\n\nThe limit is 5.",
             "in an attribute's value": '<div title="<h2>Old</h2>">\nThe limit is 5.\n</div>',
@@ -1408,7 +1409,7 @@ class ChunkingTests(unittest.TestCase):
             "in a noembed block": "<noembed>\n<h2>Example</h2>\n</noembed>\n\nThe limit is 5.",
             **{
                 f"in {tag} text cut by blank lines": f"<{tag}>\n\n<h2>Example</h2>\n\n</{tag}>\n\nThe limit is 5."
-                for tag in ("iframe", "xmp", "noembed", "noframes", "title")
+                for tag in ("iframe", "xmp", "XMP", "noembed", "noframes", "title", "textarea")
             },
         }
         held = {
@@ -1416,6 +1417,18 @@ class ChunkingTests(unittest.TestCase):
             "after an inline textarea": "Type <textarea>x</textarea> here. <h4>Mobile</h4> The limit is 5.",
             "after an xmp holding a comment opener": "<xmp>\n<!--\n</xmp>\n<h2>Mobile</h2>\n\nThe limit is 5.",
             "after an inline xmp holding one": "<div><xmp><!--</xmp><h2>Mobile</h2></div>\n\nThe limit is 5.",
+            **{
+                f"after prose naming {name}": f"{text}\n\n<h2>Mobile</h2>\n\nThe limit is 5."
+                for name, text in (
+                    ("a textarea", "Type into a <textarea> box."),
+                    ("a script", "Load it with a <script> tag."),
+                    ("a title", "Put the page name in the <title> element."),
+                )
+            },
+            "after a comment an HTML block never closes": (
+                "<div>\n<!-- draft\n</div>\n\n<h2>Mobile</h2>\n\nThe limit is 5."
+            ),
+            "after a closed inline title": "Put the name in <title>Docs</title>.\n\n<h2>Mobile</h2>\n\nThe limit is 5.",
         }
         for label, body in [*kept.items(), *held.items()]:
             with self.subTest(label):
