@@ -619,11 +619,13 @@ the Console shows what the run used.
   value only the earlier text held (the page as it stood then), never the chunk file, which now
   holds the new text; with no such value at hand, the check cannot settle it.
   The report lists each under `unknown` with its chunk and reason, including those held back
-  from earlier runs. A chunk held by writes of its page under chunk ids a later `prepare`
-  replaced lists every one of them under `earlier_writes`: check each, and name the ones found
-  by those ids (`--chunks earlier0,earlier1`), never the chunk, since naming the chunk records
-  none of them and lists them under `earlier_writes_to_name`; the page stays held until each is
-  settled. [Check whether each landed](#checking-what-is-stored), and settle it:
+  from earlier runs (`unknown_count` says how many there are; past the first 50, a write naming
+  some with `--chunks` lists theirs). Writes of a page under chunk ids a later `prepare` replaced
+  hold each of its chunks, and are listed once per page: every one of them under
+  `earlier_writes`, with the number of chunks they hold (`chunks_held`). Check each, and name
+  the ones found by those ids (`--chunks earlier0,earlier1`), never a chunk, since naming a chunk
+  records none of them and lists them under `earlier_writes_to_name`; the page stays held until
+  each is settled. [Check whether each landed](#checking-what-is-stored), and settle it:
   - **found** → `write --chunks <ids> --instance <id> --mark-stored`, naming the one instance
     the check covered; it sends nothing and stops the chunk coming up again (an earlier text's
     write is recorded as stored, and the next `write` sends the new text);

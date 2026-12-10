@@ -3458,6 +3458,7 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
                "held_repeated_path", "held_shared_source", "held_cut_changed")
     counts: dict[str, dict[str, int]] = {i: dict.fromkeys(buckets, 0) for i in instances}
     held: list[dict[str, Any]] = []  # unknown from earlier runs: listed, so each can be checked
+    held_by_page: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}  # of those, a page's earlier writes, once
     held_refused: list[dict[str, Any]] = []  # refused in an earlier run: never sent again as it is
     # A chunk with a heading path its page repeats is sent only by a write told that every instance it names keys
     # every section-keyed type on a value its records state as well (--repeated-paths-keyed), and a chunk of a page
@@ -3533,8 +3534,17 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
                     if state.earlier
                     else row.get("error") or f"{MAY_HAVE_LANDED}: the run stopped while this write was being sent"
                 )
-                held.append({"chunk": chunk["id"], "instance": instance, "error": reason,
-                             **({"earlier_writes": earlier_writes} if earlier_writes else {})})
+                # Writes of the page under earlier ids hold each of its chunks: they are listed once per instance and
+                # page, with how many chunks they hold, so a page cut into many chunks hides no other page's writes.
+                page_key = (instance, tuple(earlier_writes))
+                if not earlier_writes:
+                    held.append({"chunk": chunk["id"], "instance": instance, "error": reason})
+                elif page_key in held_by_page:
+                    held_by_page[page_key]["chunks_held"] += 1
+                else:
+                    held_by_page[page_key] = {"chunk": chunk["id"], "instance": instance, "error": reason,
+                                              "earlier_writes": earlier_writes, "chunks_held": 1}
+                    held.append(held_by_page[page_key])
             elif step in HELD_BY:
                 counts[instance][HELD_BY[step]] += 1
                 held_lists[HELD_BY[step]].append(held_entry(chunk, instance))
@@ -3611,8 +3621,10 @@ def write_locked(run: Run, cli: XmemCli, instances: list[str], args: argparse.Na
         "stopped": writer.stop_reason or None,
         "failures": failures[:50],
         "failures_count": len(failures),
-        # This run's unknown writes, then those held back from earlier runs, each with its reason.
+        # This run's unknown writes, then those held back from earlier runs, each with its reason; a page's writes
+        # under earlier ids once, with the chunks they hold.
         "unknown": (unknown + held)[:50],
+        "unknown_count": len(unknown) + len(held),
         # Refused writes stored nothing, and are not sent again as they are: this run's, then those
         # held from earlier runs, each with the server's message and the records it names.
         "refused": (refused + held_refused)[:20],
