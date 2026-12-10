@@ -1378,6 +1378,20 @@ class ChunkingTests(unittest.TestCase):
                 expected = (["API > Limits"], True) if label in held else ([], False)
                 self.assertEqual((repeated, chunks[0].repeated), expected)
 
+    def test_an_html_heading_inside_a_markdown_heading_holds_that_heading_s_section(self) -> None:
+        # An HTML heading element inside a Markdown heading names a section the path line cannot, as one anywhere else
+        # does: the heading's own section counts as repeated. A heading tag in the heading's code leaves it as it is.
+        shapes = {
+            "an HTML heading": ("### Mobile <h4>Desktop</h4>", (["API > Limits > Mobile <h4>Desktop</h4>"], True)),
+            "a tag in code": ("### Mobile `<h4>`", ([], False)),
+        }
+        for shape, (heading, expected) in shapes.items():
+            with self.subTest(shape):
+                repeated: list[str] = []
+                markdown = f"# API\n\n## Limits\n\n{heading}\n\nThe limit is 5.\n"
+                _, chunks = ingest.chunk_page(markdown, "", 6000, repeated=repeated)
+                self.assertEqual((repeated, chunks[0].repeated), expected)
+
     def test_heading_text_that_opens_no_element_leaves_the_section_as_it_is(self) -> None:
         # A heading tag is one only where a browser reads it as markup: never in a comment, an attribute's value or the
         # text of an element that holds none (a textarea), so such a section is written as on main. Such an element's
@@ -1852,15 +1866,17 @@ class HtmlTests(unittest.TestCase):
 
     def test_heading_syntax_an_html_page_writes_as_text_stays_text(self) -> None:
         # Text a page writes that reads like a heading in Markdown (`## Other`, or a line of `=` or `-` under a line
-        # break) is text in the page: it stays text in the Markdown, so it opens no section the page does not hold.
+        # break) is text in the page: it stays text in the Markdown, so it opens no section the page does not hold, an
+        # invisible character before it (dropped from the Markdown) included.
         document = (
             "<html><body><main><h1>API</h1><h2>Limits</h2><p>" + "Every plan has limits. " * 12 + "</p>"
-            "<p>## Other</p><p>Other<br>===</p><p>Third<br>---</p><p>The limit is 5.</p></main></body></html>"
+            "<p>## Other</p><p>Other<br>===</p><p>Third<br>---</p><p>\u200b## Fourth</p><p>Fifth<br>\u200b===</p>"
+            "<p>\ufeff# Sixth</p><p>The limit is 5.</p></main></body></html>"
         )
         markdown, _ = ingest.html_to_markdown(document)
         headings = [t.tag for t in ingest.markdown_parser().parse(markdown) if t.type == "heading_open"]
         self.assertEqual(headings, ["h1", "h2"], markdown)
-        for text in ("## Other", "Other", "===", "Third", "---"):
+        for text in ("## Other", "Other", "===", "Third", "---", "## Fourth", "Fifth", "# Sixth"):
             self.assertIn(text, markdown.replace("\\", ""))
 
     def test_a_heading_inside_a_table_cell_holds_its_section(self) -> None:
@@ -1890,6 +1906,26 @@ class HtmlTests(unittest.TestCase):
         self.assertNotIn("<h2>", markdown)
         self.assertIn("Plans are listed here.", markdown)
         self.assertEqual((repeated, [chunk.repeated for chunk in chunks]), ([], [False]), markdown)
+
+    def test_a_page_an_earlier_release_cached_is_fetched_and_converted_again(self) -> None:
+        # A run keeps each fetched page as the Markdown it converted it to. A page an earlier release kept, converted
+        # as that release did, is fetched and converted again rather than read as it was; the new copy is read after.
+        with tempfile.TemporaryDirectory() as tmp:
+            run = ingest.Run(tmp)
+            run.ensure()
+            page = {"url": "https://d.example/api", "key": "https://d.example/api"}
+            stem = ingest.short_hash(page["key"])
+            (run.page_dir / f"{stem}.md").write_text("# API\n\n## Mobile\n\nAs an earlier release converted it.\n")
+            (run.page_dir / f"{stem}.title").write_text("Old")
+            fetched: list[str] = []
+
+            class Fetcher(ingest.Fetcher):
+                def fetch(self, url: str) -> tuple[str, str]:
+                    fetched.append(url)
+                    return "# API\n\n<h2>Mobile</h2>\n", "API"
+
+            reads = [ingest.load_page_body(run, page, Fetcher(), False) for _ in range(2)]
+            self.assertEqual((reads, fetched), ([("# API\n\n<h2>Mobile</h2>\n", "API")] * 2, [page["url"]]))
 
     def test_a_page_whose_content_is_marked_by_role_drops_its_chrome(self) -> None:
         document = (
