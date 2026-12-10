@@ -1485,10 +1485,14 @@ NESTED_INDENTED_CODE = ["    indented_line_one = 1", "        indented_line_two 
 NESTED_TABLE = ["| Plan | Limit |", "| --- | --- |", "| Basic | 10 |", "| Team | 50 |"]
 
 
-def headings_read(text: str) -> list[tuple[str, str]]:
-    """The headings the parser reads in ``text``, by tag and text."""
+def headings_read(text: str) -> list[tuple[str, str, bool]]:
+    """The headings the parser reads in ``text``, by tag, text and whether a list or a quote holds them."""
     tokens = ingest.markdown_parser().parse(text)
-    return [(token.tag, tokens[n + 1].content) for n, token in enumerate(tokens) if token.type == "heading_open"]
+    return [
+        (token.tag, tokens[n + 1].content, token.level > 0)
+        for n, token in enumerate(tokens)
+        if token.type == "heading_open"
+    ]
 
 
 class SizeCutTests(unittest.TestCase):
@@ -1536,12 +1540,13 @@ class SizeCutTests(unittest.TestCase):
 
     def test_a_size_cut_that_starts_a_part_with_heading_syntax_holds_every_part(self) -> None:
         # Text the parser reads as a heading only at the start of a line, there once a size cut falls right before it
-        # (mid-line, or after a sentence), would open a section of its own under the enclosing section's path line:
-        # every part of the section is held instead.
+        # (mid-line, or after a sentence), would open a section of its own under the enclosing section's path line, as
+        # would a heading a list item holds once a cut leaves it outside the item: every part of the section is held.
         sentence = "Plans list their seats and limits on the settings page for each member of the team. "
         shapes = {
             "a cut mid-line": "x" * 500 + "## Mobile apps sync every hour.\nNext line.",
             "a cut after a sentence": sentence * 6 + "## Mobile apps sync every hour.",
+            "a cut before a list item's heading": "- " + sentence * 6 + "\n\n  ## Mobile apps sync.\n\n  Next line.",
         }
         for shape, text in shapes.items():
             with self.subTest(shape):
@@ -1564,8 +1569,25 @@ class SizeCutTests(unittest.TestCase):
             with self.subTest(shape):
                 _, chunks = ingest.chunk_page(f"# Guide\n\n## Plans\n\n{text}\n\nAfter.\n", "", 6000)
                 body = chunks[0].body
-                self.assertNotIn(("h2", "Mobile apps sync."), headings_read(body), body)
+                self.assertNotIn(("h2", "Mobile apps sync."), [h[:2] for h in headings_read(body)], body)
                 after = body[body.index("Mobile apps sync.") : body.index("After.")]
+                self.assertIn(f"\n{ingest.SECTION_PATH}Guide > Plans\n", after, body)
+
+    def test_a_heading_a_list_item_holds_stays_in_it_after_a_quoted_path_line(self) -> None:
+        # A cut after a quoted path line in a list item, at an HTML line break or a label's line end, would leave the
+        # heading the item holds further on outside the item, a heading of the page itself: the item is not cut, and
+        # the section's path line follows the whole list.
+        item = "\n\n  ## Inner heading\n\n  Text."
+        shapes = {
+            "after an HTML line break": "- See Section path: Guide > Other<br>more" + item,
+            "after a label at a line's end": "- See Section path: Guide > Other\n  more" + item,
+        }
+        for shape, text in shapes.items():
+            with self.subTest(shape):
+                _, chunks = ingest.chunk_page(f"# Guide\n\n## Plans\n\n{text}\n\nAfter.\n", "", 6000)
+                body = chunks[0].body
+                self.assertIn(("h2", "Inner heading", True), headings_read(body), body)
+                after = body[body.index("Inner heading") : body.index("After.")]
                 self.assertIn(f"\n{ingest.SECTION_PATH}Guide > Plans\n", after, body)
 
 
