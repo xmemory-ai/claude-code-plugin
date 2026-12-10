@@ -3141,8 +3141,10 @@ class Attempt:
     write_id: str | None = None
     # The page's source, as the row that sent it named it: kept whatever later rows carry.
     url: str = ""
-    # Where the row that started it stands in the log, so attempts at different chunks are ordered.
+    # Where the row that started it stands in the log, so attempts at different chunks are ordered, and where its
+    # newest row does, so a later send is known to have left after all that is known of it.
     seq: int = 0
+    last: int = 0
 
     @property
     def status(self) -> str:
@@ -3190,9 +3192,12 @@ class WriteLog:
         # A failure before anything was sent (`preflight`) is an attempt of its own, so it ends none that was sent.
         attempt = None if row["status"] == "sending" or row.get("preflight") else self._attempt_of(attempts, row)
         if attempt is None:
-            attempts.append(Attempt(row["hash"], row, row.get("write_id"), str(row.get("url") or ""), self.rows))
+            attempts.append(
+                Attempt(row["hash"], row, row.get("write_id"), str(row.get("url") or ""), self.rows, self.rows)
+            )
             return
         attempt.row = row
+        attempt.last = self.rows
         attempt.write_id = row.get("write_id") or attempt.write_id
         attempt.url = attempt.url or str(row.get("url") or "")
 
@@ -3239,11 +3244,16 @@ class WriteLog:
         land, failed, refused or never sent, leaves the instance holding what it held. A failed attempt says nothing of
         the text either, so a refusal of it before still stands: the text is `refused` until it is sent again.
         A write of the chunk's page under an id a later prepare replaced (`earlier`, `renamed_away`) holds the chunk as
-        one of its own would, until a write of the chunk leaves after it.
+        one of its own would: one still in flight by its id until it is followed to its end, whatever the chunk's own
+        writes did since, and one that may have landed until a write of the chunk that may hold leaves after the
+        newest row about it, such as a follow that found it too old to look up (a failed or refused one holds nothing).
         """
         tried = [a for a in self.attempts.get((instance, chunk), []) if a.status != "not_sent"]
-        left = [a for a in tried if not a.row.get("preflight")]
-        gating = tuple(a for a in earlier if not left or a.seq > left[-1].seq)
+        holding = [a for a in tried if not a.row.get("preflight") and a.status in MAY_HOLD]
+        gating = tuple(
+            a for a in earlier
+            if (a.status in ("queued", "pending") and a.write_id) or not holding or a.last > holding[-1].seq
+        )
         followed = next((a for a in gating if a.status in ("queued", "pending") and a.write_id), None)
         if followed is not None:
             return ChunkState("pending", followed, earlier=gating)

@@ -2404,6 +2404,44 @@ class WriteLoopTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn(earlier[0], refused["error"])
 
+    def test_an_earlier_write_of_a_page_still_unsettled_holds_a_chunk_that_kept_its_id(self) -> None:
+        # A release names one chunk of a page otherwise and keeps the other's id. A write of the renamed chunk still in
+        # flight by its id is followed before the kept chunk's new text is sent, whatever that chunk's own writes did
+        # since; one that may have landed waits on a check, unless a write of the kept chunk that may hold left after
+        # it: a failed one holds nothing.
+        cases = {
+            "in flight, the kept chunk written since": ("queued", "completed", "pending", "pending"),
+            "in flight and gone, the kept chunk written since": ("queued", "completed", "status_not_found", "unknown"),
+            "may have landed, the kept chunk failing since": ("sending", "failed", "ok", "unknown"),
+        }
+        for label, (earlier_status, kept_status, mode, expected) in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                sections = {f"Part {n}": f"Part {n} allows {n} seats. " * 12 for n in range(1, 3)}
+                (self.docs / "beta.md").write_text(page("Beta", sections))
+                run_main(["prepare", "--run", self.run_dir, "--max-chars", "500"])
+                manifest = Path(self.run_dir, "manifest.jsonl")
+                rows = ingest.read_jsonl(manifest)
+                renamed, kept = [row for row in rows if "beta" in row["url"]][:2]
+                os.replace(Path(self.run_dir, renamed["file"]), Path(self.run_dir, "chunks", "earlier0.md"))
+                renamed.update(id="earlier0", file="chunks/earlier0.md")
+                ingest.write_jsonl(manifest, rows)
+                ingest.append_log(Path(self.run_dir, "state.jsonl"), [
+                    {"at": "then", "instance": INSTANCE, "chunk": "earlier0", "hash": renamed["hash"],
+                     "status": earlier_status,
+                     **({"write_id": "22222222-2222-4222-8222-000000000000"} if earlier_status == "queued" else {})},
+                    {"at": "then", "instance": INSTANCE, "chunk": kept["id"], "hash": "0" * 64, "status": kept_status,
+                     **({"write_id": "33333333-3333-4333-8333-000000000000"} if kept_status == "completed" else {})},
+                ])
+                run_main(["prepare", "--run", self.run_dir, "--max-chars", "500"])
+                ids = {row["id"] for row in ingest.read_jsonl(manifest)}
+                self.assertEqual(("earlier0" in ids, kept["id"] in ids), (False, True))
+                self.mode(mode)
+                _, report = self.write("--chunks", kept["id"], "--status-timeout", "1")
+                counts = report["instances"][INSTANCE]
+                self.assertEqual((self.calls("--no-wait"), counts["completed"], counts[expected]), (0, 0, 1), report)
+                self.tearDown()
+
     def polled(self) -> set[str]:
         """The write ids the fake was asked the status of."""
         lines = (self.state / "calls.jsonl").read_text().splitlines() if (self.state / "calls.jsonl").exists() else []
