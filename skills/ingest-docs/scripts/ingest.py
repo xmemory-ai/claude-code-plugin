@@ -506,7 +506,10 @@ def html_to_markdown(document: str) -> tuple[str, str]:
     for anchor in main.find_all("a", class_="headerlink"):
         anchor.decompose()
     # Markdown has no heading inside a table cell: one the page writes there stays a heading element in the cell, which
-    # holds its section (`html_heading`), rather than becoming the cell's text under the section around the table.
+    # holds its section (`html_headings`), rather than becoming the cell's text under the section around the table. It
+    # is carried through the conversion as a `cellheading` element; one the page itself names so is its text alone.
+    for element in main.find_all("cellheading"):
+        element.unwrap()
     for heading in main.find_all(re.compile(r"^h[1-6]$")):
         if heading.find_parent(["td", "th"]) is not None:
             heading["data-heading"] = heading.name
@@ -1022,38 +1025,37 @@ class HeadingFinder(HTMLParser):
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
-        self.inert = ""
         self.found = False
 
     def handle_starttag(self, tag: str, attrs: Any) -> None:
-        if self.inert:
-            return
         if tag in INERT_ELEMENTS:
-            self.inert = tag
+            # Its text is read as raw text up to its end tag, a comment opener in it included, as a browser reads it,
+            # on every Python release (the parser's own list of such elements differs between them).
+            self.set_cdata_mode(tag)
         elif re.fullmatch(r"h[1-6]", tag):
             self.found = True
 
-    def handle_endtag(self, tag: str) -> None:
-        if tag == self.inert:
-            self.inert = ""
 
-
-def opens_heading(markup: str) -> bool:
+def html_headings(tokens: list[Any]) -> set[int]:
+    """The tokens, by `id`, that are raw HTML holding a heading element, which renders as a heading but opens no
+    section of the page's path; a tag in code is code, not HTML. The page's raw HTML is read in order by one reader,
+    so an inert element's text runs on to its end tag across the blank lines that cut it into several blocks, and a
+    heading tag inside an inline textarea is its text."""
     finder = HeadingFinder()
-    finder.feed(markup)
-    finder.close()
-    return finder.found
-
-
-def html_heading(token: Any) -> bool:
-    """Whether ``token`` is raw HTML holding a heading element, which renders as a heading but opens no section of
-    the page's path; a tag in code is code, not HTML. A paragraph's inline HTML is read in order, so a heading tag
-    inside an inline textarea is its text."""
-    if token.type == "html_block":
-        return opens_heading(token.content)
-    children = (token.children or []) if token.type == "inline" else []
-    inline = [child.content for child in children if child.type == "html_inline"]
-    return bool(inline) and opens_heading("".join(inline))
+    found: set[int] = set()
+    for token in tokens:
+        if token.type == "html_block":
+            fragments = [token.content]
+        elif token.type == "inline":
+            fragments = [child.content for child in token.children or [] if child.type == "html_inline"]
+        else:
+            continue
+        for fragment in fragments:
+            finder.found = False
+            finder.feed(fragment)
+            if finder.found:
+                found.add(id(token))
+    return found
 
 
 def code_kind(token: Any) -> str:
@@ -1103,6 +1105,7 @@ def parse_blocks(markdown: str) -> list[Block]:
     lines = markdown.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     tokens = markdown_parser().parse("\n".join(lines))
     blocks: list[Block] = []
+    html_heading = html_headings(tokens)
 
     def text_lines(start: int, end: int) -> None:
         run: list[str] = []
@@ -1144,7 +1147,7 @@ def parse_blocks(markdown: str) -> list[Block]:
             # A heading inside a list item or a quote, or an HTML heading element anywhere in a block, opens no section
             # of the page's path (`assign_paths`).
             heading = (nested and any(t.type == "heading_open" for t in inner)) or any(
-                html_heading(t) for t in (token, *inner)
+                id(t) in html_heading for t in (token, *inner)
             )
             items = list_items(source, [t for t in inner if t.type == "list_item_open"], start) if nested else ()
             blocks.append(Block(kind, "\n".join(source), code=code if nested else (), tables=tables if nested else (),
