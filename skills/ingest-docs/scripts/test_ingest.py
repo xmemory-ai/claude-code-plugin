@@ -1380,8 +1380,9 @@ class ChunkingTests(unittest.TestCase):
 
     def test_heading_text_that_opens_no_element_leaves_the_section_as_it_is(self) -> None:
         # A heading tag is one only where a browser reads it as markup: never in a comment, an attribute's value or the
-        # text of an element that holds none (a textarea), so such a section is written as on main. A real heading
-        # beside them still holds the section.
+        # text of an element that holds none (a textarea), so such a section is written as on main. Such an element's
+        # text runs to its end tag across the blank lines that cut the page's HTML into several blocks, and a comment
+        # opener in it is its text too. A real heading beside them still holds the section.
         kept = {
             "in an HTML comment": "<!-- <h2>Archived</h2> -->\n\nThe limit is 5.",
             "in an attribute's value": '<div title="<h2>Old</h2>">\nThe limit is 5.\n</div>',
@@ -1391,10 +1392,16 @@ class ChunkingTests(unittest.TestCase):
             "in an xmp block": "<xmp>\n<h2>Example</h2>\n</xmp>\n\nThe limit is 5.",
             "in an inline xmp": "Type <xmp><h2>Example</h2></xmp> here. The limit is 5.",
             "in a noembed block": "<noembed>\n<h2>Example</h2>\n</noembed>\n\nThe limit is 5.",
+            **{
+                f"in {tag} text cut by blank lines": f"<{tag}>\n\n<h2>Example</h2>\n\n</{tag}>\n\nThe limit is 5."
+                for tag in ("iframe", "xmp", "noembed", "noframes", "title")
+            },
         }
         held = {
             "after a comment": "<!-- note -->\n<h2>Mobile</h2>\n\nThe limit is 5.",
             "after an inline textarea": "Type <textarea>x</textarea> here. <h4>Mobile</h4> The limit is 5.",
+            "after an xmp holding a comment opener": "<xmp>\n<!--\n</xmp>\n<h2>Mobile</h2>\n\nThe limit is 5.",
+            "after an inline xmp holding one": "<div><xmp><!--</xmp><h2>Mobile</h2></div>\n\nThe limit is 5.",
         }
         for label, body in [*kept.items(), *held.items()]:
             with self.subTest(label):
@@ -1846,6 +1853,21 @@ class HtmlTests(unittest.TestCase):
         repeated: list[str] = []
         _, chunks = ingest.chunk_page(markdown, "", 6000, repeated=repeated)
         self.assertEqual((repeated, [chunk.repeated for chunk in chunks]), (["API > Limits"], [True]), markdown)
+
+    def test_an_element_the_page_names_like_the_cell_heading_placeholder_stays_text(self) -> None:
+        # A heading in a table cell is carried through the conversion as an element of its own; an element of the page
+        # that bears that element's name is not one, so it stays text and holds no section.
+        document = (
+            "<html><body><main><h1>API</h1><h2>Limits</h2><p>" + "Every plan has limits. " * 12 + "</p>"
+            '<p><cellheading data-heading="h2">Plans</cellheading> are listed here. The limit is 5.</p>'
+            "</main></body></html>"
+        )
+        markdown, _ = ingest.html_to_markdown(document)
+        repeated: list[str] = []
+        _, chunks = ingest.chunk_page(markdown, "", 6000, repeated=repeated)
+        self.assertNotIn("<h2>", markdown)
+        self.assertIn("Plans are listed here.", markdown)
+        self.assertEqual((repeated, [chunk.repeated for chunk in chunks]), ([], [False]), markdown)
 
     def test_a_page_whose_content_is_marked_by_role_drops_its_chrome(self) -> None:
         document = (
