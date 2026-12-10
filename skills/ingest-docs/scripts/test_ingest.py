@@ -1397,7 +1397,8 @@ class ChunkingTests(unittest.TestCase):
         # text of an element that holds none (a textarea), so such a section is written as on main. Such an element's
         # text runs to its end tag across the blank lines that cut the page's HTML into several blocks, and a comment
         # opener in it is its text too. A real heading beside them still holds the section, one after such an element
-        # or a comment the page never closes too (prose naming a tag), as either carries nothing past its own HTML.
+        # or a comment the page never closes too (prose naming a tag), as either carries nothing past its own HTML, and
+        # one after an empty comment a browser closes at once (`<!-->`), whatever comment closer comes later.
         kept = {
             "in an HTML comment": "<!-- <h2>Archived</h2> -->\n\nThe limit is 5.",
             "in an attribute's value": '<div title="<h2>Old</h2>">\nThe limit is 5.\n</div>',
@@ -1429,6 +1430,18 @@ class ChunkingTests(unittest.TestCase):
                 "<div>\n<!-- draft\n</div>\n\n<h2>Mobile</h2>\n\nThe limit is 5."
             ),
             "after a closed inline title": "Put the name in <title>Docs</title>.\n\n<h2>Mobile</h2>\n\nThe limit is 5.",
+            **{
+                f"after an empty comment, {shape}, with a comment closer later": (
+                    f"{opening}\n\n<h2>Mobile</h2>\n\nThe limit is 5.\n\n<h2>Desktop</h2>\n\nThe limit is 10."
+                    "\n\n<!-- end -->"
+                )
+                for shape, opening in (
+                    ("<!--> in prose", "Note <!--> here."),
+                    ("<!---> in prose", "Note <!---> here."),
+                    ("<!--> as a block", "<!-->"),
+                    ("<!---> in a div", "<div>\n<!--->\n</div>"),
+                )
+            },
         }
         for label, body in [*kept.items(), *held.items()]:
             with self.subTest(label):

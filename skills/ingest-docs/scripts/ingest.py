@@ -1057,6 +1057,12 @@ class HeadingFinder(HTMLParser):
         elif re.fullmatch(r"h[1-6]", tag):
             self.headings.append(self.position())
 
+    def parse_comment(self, i: int, report: bool = True) -> int:
+        # An empty comment (`<!-->`, `<!--->`) ends where it starts, as a browser and Python 3.14 read it: earlier
+        # releases look for a later `-->` first and read everything up to it as the comment.
+        empty = re.compile(r"<!---?>").match(self.rawdata, i)
+        return empty.end() if empty else super().parse_comment(i, report)
+
     def left_open(self) -> int | None:
         """The offset of what ``text`` opens and never closes (an inert element, a comment or a tag), or None."""
         if self.cdata_elem is not None:
