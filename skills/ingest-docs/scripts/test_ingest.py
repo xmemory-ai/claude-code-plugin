@@ -1920,6 +1920,20 @@ class HtmlTests(unittest.TestCase):
         self.assertIn("Plans are listed here.", markdown)
         self.assertEqual((repeated, [chunk.repeated for chunk in chunks]), ([], [False]), markdown)
 
+    def test_an_element_named_like_a_heading_past_the_six_html_defines_stays_text(self) -> None:
+        # A browser shows an element a page names like a heading beyond the six HTML defines (`<h0>`, `<h7>`, `<h10>`)
+        # as its text alone: it stays text in the Markdown, so it opens no section the page does not hold.
+        document = (
+            "<html><body><main><h1>API</h1><h2>Limits</h2><p>" + "Every plan has limits. " * 12 + "</p>"
+            "<h7>Mobile</h7><p>The limit is 5.</p><h0>Desktop</h0><p>The limit is 9.</p><h10>Watch</h10><p>None.</p>"
+            "</main></body></html>"
+        )
+        markdown, _ = ingest.html_to_markdown(document)
+        headings = [t.tag for t in ingest.markdown_parser().parse(markdown) if t.type == "heading_open"]
+        self.assertEqual(headings, ["h1", "h2"], markdown)
+        for text in ("Mobile", "Desktop", "Watch"):
+            self.assertIn(text, markdown)
+
     def test_a_page_an_earlier_release_cached_is_fetched_and_converted_again(self) -> None:
         # A run keeps each fetched page as the Markdown it converted it to. A page an earlier release kept, converted
         # as that release did, is fetched and converted again rather than read as it was; the new copy is read after.
