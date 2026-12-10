@@ -3383,6 +3383,30 @@ class WriteLoopTests(unittest.TestCase):
         code, marked = run_main(["write", "--run", self.run_dir, "--instance", OTHER, "--chunks", chunk["id"], "--mark-stored"])
         self.assertEqual(marked["not_unknown"], [{"chunk": chunk["id"], "instance": OTHER, "status": "completed"}])
 
+    def test_mark_stored_records_the_write_the_check_found_and_not_a_later_one_of_the_same_text(self) -> None:
+        # A write that may have landed (with the server's id, or sent with none back) and a later forced rewrite of the
+        # same text that was refused: the check finds the first one stored, so --mark-stored records that one, and the
+        # refused rewrite stands refused, so --resend-refused sends it again.
+        manifest = ingest.read_jsonl(Path(self.run_dir, "manifest.jsonl"))[:2]
+        rows = []
+        for chunk, earlier_id in zip(manifest, ("w-expired", None)):
+            sent = {"at": "then", "instance": INSTANCE, "chunk": chunk["id"], "hash": chunk["hash"], "url": chunk["url"]}
+            rows.append({**sent, "status": "sending"})
+            if earlier_id:
+                rows.append({**sent, "status": "unknown", "write_id": earlier_id, "error": "status expired"})
+            rows.append({**sent, "status": "sending", "forced": True})
+            rows.append({**sent, "status": "refused", "write_id": f"w-refused-{chunk['id']}", "error": "refused"})
+        ingest.append_log(Path(self.run_dir, "state.jsonl"), rows)
+        ids = [chunk["id"] for chunk in manifest]
+        code, marked = self.write("--chunks", ",".join(ids), "--mark-stored")
+        self.assertEqual((code, [entry["chunk"] for entry in marked["marked_stored"]]), (0, ids))
+        _, status = run_main(["status", "--run", self.run_dir])
+        self.assertEqual(status["instances"][INSTANCE]["unknown"], 0)
+        self.mode("ok")
+        code, report = self.write("--chunks", ",".join(ids), "--resend-refused")
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 2))
+        self.assertEqual(self.calls("--no-wait"), 2)
+
     def test_a_lost_connection_stops_the_run_instead_of_leaving_every_chunk_unknown(self) -> None:
         self.mode("network_down")
         code, report = self.write("--all")

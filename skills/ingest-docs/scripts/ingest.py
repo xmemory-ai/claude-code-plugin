@@ -3178,6 +3178,11 @@ class WriteLog:
 
     @staticmethod
     def _attempt_of(attempts: list[Attempt], row: dict[str, Any]) -> Attempt | None:
+        # A row naming the attempt it records (`--mark-stored`) by the log row that started it is that attempt's,
+        # whatever later send of the same text there is.
+        started = row.get("attempt_row")
+        if isinstance(started, int) and not isinstance(started, bool):
+            return next((a for a in attempts if a.seq == started), None)
         write_id = row.get("write_id")
         if write_id:
             known = next((a for a in reversed(attempts) if a.write_id == write_id), None)
@@ -3401,9 +3406,12 @@ def mark_stored(run: Run, instances: list[str], args: argparse.Namespace) -> int
                 continue
             attempt, url = state.attempt, chunk.get("url", "")
         # The attempt that may have landed is what is marked, of the current text or an earlier one, with its page's
-        # source, so `prepare` knows records may be stored under it.
+        # source, so `prepare` knows records may be stored under it. The row names that attempt by the log row that
+        # started it, and by the server's id where it has one, so it is recorded on that send and never on a later
+        # send of the same text, such as a refused rewrite.
         rows.append({"at": now_iso(), **entry, "chunk": attempt.row["chunk"], "hash": attempt.hash,
-                     "url": attempt.url or url, "status": "completed", "note": "marked stored after a check"})
+                     "url": attempt.url or url, "status": "completed", "note": "marked stored after a check",
+                     "attempt_row": attempt.seq, **({"write_id": attempt.write_id} if attempt.write_id else {})})
         marked.append(entry)
     append_log(run.state, rows)
     emit({"run": str(run.root), "marked_stored": marked, "not_unknown": left, "earlier_writes_to_name": to_name})
