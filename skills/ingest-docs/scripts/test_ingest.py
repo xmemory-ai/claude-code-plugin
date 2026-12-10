@@ -1478,6 +1478,12 @@ NESTED_INDENTED_CODE = ["    indented_line_one = 1", "        indented_line_two 
 NESTED_TABLE = ["| Plan | Limit |", "| --- | --- |", "| Basic | 10 |", "| Team | 50 |"]
 
 
+def headings_read(text: str) -> list[tuple[str, str]]:
+    """The headings the parser reads in ``text``, by tag and text."""
+    tokens = ingest.markdown_parser().parse(text)
+    return [(token.tag, tokens[n + 1].content) for n, token in enumerate(tokens) if token.type == "heading_open"]
+
+
 class SizeCutTests(unittest.TestCase):
     def test_a_size_cut_that_changes_what_the_parser_reads_holds_every_part_of_its_section(self) -> None:
         # A list or a quote too long for one chunk is cut around the code and tables it holds. Each part is read back
@@ -1518,7 +1524,42 @@ class SizeCutTests(unittest.TestCase):
         _, chunks = ingest.chunk_page(markdown, "", 6000)
         body = chunks[0].body
         self.assertEqual(body.count("| `Name` | Path |"), 2, body)
-        self.assertLess(body.index(f"{ingest.SECTION_PATH}Guide > Limits\n"), body.index("| m | x |"), body)
+        between = body[body.index("| n | Section path: Guide > A |") : body.index("| m | x |")]
+        self.assertIn(f"\n{ingest.SECTION_PATH}Guide > Limits\n", between, body)
+
+    def test_a_size_cut_that_starts_a_part_with_heading_syntax_holds_every_part(self) -> None:
+        # Text the parser reads as a heading only at the start of a line, there once a size cut falls right before it
+        # (mid-line, or after a sentence), would open a section of its own under the enclosing section's path line:
+        # every part of the section is held instead.
+        sentence = "Plans list their seats and limits on the settings page for each member of the team. "
+        shapes = {
+            "a cut mid-line": "x" * 500 + "## Mobile apps sync every hour.\nNext line.",
+            "a cut after a sentence": sentence * 6 + "## Mobile apps sync every hour.",
+        }
+        for shape, text in shapes.items():
+            with self.subTest(shape):
+                _, chunks = ingest.chunk_page(f"# Guide\n\n## Plans\n\n{text}\n", "", 500)
+                self.assertGreater(len(chunks), 1)
+                self.assertEqual({c.cut_changed for c in chunks}, {True})
+
+    def test_heading_syntax_after_a_quoted_path_line_stays_text(self) -> None:
+        # Text the parser would read as a heading once a cut after a quoted path line starts a line with it, after an
+        # HTML line break in prose, a list or a quote, or on the next line of a raw HTML block, is not cut off: it stays
+        # text, and the section's path line follows the whole block.
+        quoted = "See Section path: Guide > Other<br>## Mobile apps sync."
+        shapes = {
+            "prose": quoted,
+            "a list": f"- {quoted}",
+            "a quote": f"> {quoted}",
+            "a raw HTML block": "<div>\nSection path: Guide > Other\n## Mobile apps sync.\n</div>",
+        }
+        for shape, text in shapes.items():
+            with self.subTest(shape):
+                _, chunks = ingest.chunk_page(f"# Guide\n\n## Plans\n\n{text}\n\nAfter.\n", "", 6000)
+                body = chunks[0].body
+                self.assertNotIn(("h2", "Mobile apps sync."), headings_read(body), body)
+                after = body[body.index("Mobile apps sync.") : body.index("After.")]
+                self.assertIn(f"\n{ingest.SECTION_PATH}Guide > Plans\n", after, body)
 
 
 class DiscoveryTests(unittest.TestCase):
