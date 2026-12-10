@@ -1786,7 +1786,9 @@ PRE_TAG = re.compile(r"<pre[\s>]", re.IGNORECASE)
 
 def parsed_values(text: str) -> ParsedValues:
     """What the parser reads in ``text`` that a cut must leave as it is: its tables' body rows in order, their header
-    rows, its inline code and its code blocks, an HTML `<pre>` block among them, each by content."""
+    rows, the inline code outside them, and its code blocks, an HTML `<pre>` block among them, each by content and
+    ending in a line break, as a fence the page leaves open at its end is read too.
+    A header row's inline code is its header's: each part of a table cut by size repeats the header."""
     body: list[tuple[str, ...]] = []
     head: set[tuple[str, ...]] = set()
     spans: list[str] = []
@@ -1807,9 +1809,10 @@ def parsed_values(text: str) -> ParsedValues:
         elif token.type == "inline":
             if row is not None:
                 row.append(token.content)
-            spans.extend(child.content for child in token.children or [] if child.type == "code_inline")
+            if not in_head:
+                spans.extend(child.content for child in token.children or [] if child.type == "code_inline")
         elif token.type in ("fence", "code_block") or (token.type == "html_block" and PRE_TAG.search(token.content)):
-            code.append(token.content)
+            code.append(token.content if token.content.endswith("\n") else token.content + "\n")
     return body, head, spans, code
 
 

@@ -1490,6 +1490,36 @@ class SizeCutTests(unittest.TestCase):
                 self.assertGreater(len(chunks), 1)
                 self.assertEqual({c.cut_changed for c in chunks}, {held})
 
+    def test_a_size_cut_that_keeps_a_table_or_code_as_it_was_holds_nothing(self) -> None:
+        # Each part of a table cut by size repeats its header, inline code in it included, and code cut between its
+        # lines is fenced again in each part, a fence the page leaves open at its end too: the parser reads the same
+        # rows, header, inline code and code in the parts, so none is held.
+        rows = "\n".join(f"| widget-{i:04d} | {i} seats for each plan |" for i in range(400))
+        code = "\n".join(f"line {i:04d} " + "x" * 45 for i in range(40))
+        shapes = {
+            "a table with inline code in its header": (
+                f"# Guide\n\n## Limits\n\n| `name` | Max |\n| --- | --- |\n{rows}\n", ingest.MAX_CHARS_DEFAULT
+            ),
+            "a fence the page leaves open": ("# Big\n\n## Code\n\n```\n" + code + "\n", 500),
+        }
+        for shape, (markdown, size) in shapes.items():
+            with self.subTest(shape):
+                _, chunks = ingest.chunk_page(markdown, "", size)
+                self.assertGreater(len(chunks), 1)
+                self.assertEqual({c.cut_changed for c in chunks}, {False})
+
+    def test_a_quoted_path_row_of_a_table_with_inline_code_in_its_header_is_followed_by_the_path(self) -> None:
+        # A table row that reads like a path line is followed by the section's own path line, the table going on under
+        # its header again, whatever inline code that header holds.
+        markdown = (
+            "# Guide\n\n## Limits\n\n| `Name` | Path |\n| --- | --- |\n| n | Section path: Guide > A |\n| m | x |"
+            "\n\nAfter.\n"
+        )
+        _, chunks = ingest.chunk_page(markdown, "", 6000)
+        body = chunks[0].body
+        self.assertEqual(body.count("| `Name` | Path |"), 2, body)
+        self.assertLess(body.index(f"{ingest.SECTION_PATH}Guide > Limits\n"), body.index("| m | x |"), body)
+
 
 class DiscoveryTests(unittest.TestCase):
     def test_canonical_key_folds_the_renderings_of_one_page(self) -> None:
