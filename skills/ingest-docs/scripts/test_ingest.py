@@ -1378,6 +1378,27 @@ class ChunkingTests(unittest.TestCase):
                 expected = (["API > Limits"], True) if label in held else ([], False)
                 self.assertEqual((repeated, chunks[0].repeated), expected)
 
+    def test_heading_text_that_opens_no_element_leaves_the_section_as_it_is(self) -> None:
+        # A heading tag is one only where a browser reads it as markup: never in a comment, an attribute's value or the
+        # text of an element that holds none (a textarea), so such a section is written as on main. A real heading
+        # beside them still holds the section.
+        kept = {
+            "in an HTML comment": "<!-- <h2>Archived</h2> -->\n\nThe limit is 5.",
+            "in an attribute's value": '<div title="<h2>Old</h2>">\nThe limit is 5.\n</div>',
+            "in a textarea block": "<textarea>\n<h2>Example</h2>\n</textarea>\n\nThe limit is 5.",
+            "in an inline textarea": "Type <textarea><h2>Example</h2></textarea> here. The limit is 5.",
+        }
+        held = {
+            "after a comment": "<!-- note -->\n<h2>Mobile</h2>\n\nThe limit is 5.",
+            "after an inline textarea": "Type <textarea>x</textarea> here. <h4>Mobile</h4> The limit is 5.",
+        }
+        for label, body in [*kept.items(), *held.items()]:
+            with self.subTest(label):
+                repeated: list[str] = []
+                _, chunks = ingest.chunk_page(f"# API\n\n## Limits\n\n{body}\n", "", 6000, repeated=repeated)
+                expected = (["API > Limits"], True) if label in held else ([], False)
+                self.assertEqual((repeated, chunks[0].repeated), expected)
+
     def test_a_pipe_ends_a_quoted_path_only_in_a_table_row(self) -> None:
         # Outside a table a pipe is part of the path, after a pipe of the prose before the label too: the quote names
         # the real `A | B` section, which carries the note. In a row of a table, as the parser reads one, a cell ends at
@@ -1709,6 +1730,21 @@ class HtmlTests(unittest.TestCase):
         self.assertIn("| Plan | Limit |\n| --- | --- |\n| pro | 8 |", markdown)
         for chrome in ("Sidebar", "Copyright", "var x"):
             self.assertNotIn(chrome, markdown)
+
+    def test_a_heading_tag_an_html_page_escapes_stays_text_and_holds_no_section(self) -> None:
+        # A page explaining the syntax writes the tag escaped (`&lt;h2&gt;`): it is text, so the Markdown the page
+        # becomes opens no element there, and its section is written. A real heading element is still a heading.
+        document = (
+            "<html><body><main><h1>API</h1><h2>Limits</h2>"
+            "<p>Write &lt;h2&gt; to open a section, and &lt;/h2&gt; to close it.</p>"
+            "<p>" + "The limit is five requests a second for each key the account holds. " * 4 + "</p>"
+            "</main></body></html>"
+        )
+        markdown, _ = ingest.html_to_markdown(document)
+        repeated: list[str] = []
+        _, chunks = ingest.chunk_page(markdown, "", 6000, repeated=repeated)
+        self.assertIn("## Limits\n", markdown)
+        self.assertEqual((repeated, [chunk.repeated for chunk in chunks]), ([], [False] * len(chunks)))
 
     def test_a_page_whose_content_is_marked_by_role_drops_its_chrome(self) -> None:
         document = (
