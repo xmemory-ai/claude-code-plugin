@@ -481,6 +481,10 @@ def tidy_prose(markdown: str) -> str:
 # A `<` that opens a tag, an end tag, a comment or a declaration in HTML.
 TAG_OPENING = re.compile(r"<(?=[A-Za-z/!?])")
 
+# The version of the Markdown a fetched page converts to (`html_to_markdown`, `tidy_prose`), in the name of each page a
+# run keeps (`load_page_body`). Raise it with any change to what a page converts to.
+CONVERSION_VERSION = 2
+
 
 def html_to_markdown(document: str) -> tuple[str, str]:
     """Convert an HTML page to Markdown, keeping the main content: (markdown, <title>).
@@ -522,8 +526,9 @@ def html_to_markdown(document: str) -> tuple[str, str]:
             # Text the page escapes (`&lt;h2&gt;`) stays text: a `<` that would open a tag or a comment is escaped, so
             # the Markdown opens no element the page does not hold, and text that would read as a heading (`## Other`,
             # or a line of `=` or `-` under a line break) is escaped, so it opens no section the page does not hold.
-            # Code keeps its text as written.
-            escaped = TAG_OPENING.sub(r"\\<", super().escape(text, *args, **kwargs))
+            # Invisible characters are dropped first, as `tidy_prose` drops them from the Markdown, so none hides such
+            # text from the check. Code keeps its text as written.
+            escaped = TAG_OPENING.sub(r"\\<", super().escape(INVISIBLE.sub("", text), *args, **kwargs))
             return HEADING_LOOKALIKE.sub(r"\1\\\2", escaped)
 
         def convert_cellheading(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
@@ -1132,8 +1137,10 @@ def parse_blocks(markdown: str) -> list[Block]:
         kind = BLOCK_KINDS.get(token.type) or code_kind(token) or "text"
         if kind == "heading":
             inline = tokens[i + 1].content
+            # An HTML heading element inside the heading opens a section its path line cannot name, as one anywhere
+            # else does: the heading's own section counts as repeated (`assign_paths`).
             blocks.append(Block("heading", "\n".join(source), int(token.tag[1:]), clean_heading(inline),
-                                source_heading(inline)))
+                                source_heading(inline), nested_heading=id(tokens[i + 1]) in html_heading))
         else:
             inner = list(inner_tokens(tokens, i))
             code = tuple(
@@ -2102,8 +2109,11 @@ def load_page_body(run: Run, page: dict[str, Any], fetcher: Fetcher, refresh: bo
         if extension(location) in HTML_EXTS or looks_like_html(raw):
             return html_to_markdown(raw)
         return raw, ""
-    cache = run.page_dir / f"{short_hash(page['key'])}.md"
-    meta = run.page_dir / f"{short_hash(page['key'])}.title"
+    # The name carries the conversion's version: a page an earlier release kept, converted as that release did, is
+    # fetched and converted again rather than read as it was.
+    stem = f"{short_hash(page['key'])}.c{CONVERSION_VERSION}"
+    cache = run.page_dir / f"{stem}.md"
+    meta = run.page_dir / f"{stem}.title"
     if cache.exists() and not refresh:
         return cache.read_text(encoding="utf-8"), meta.read_text(encoding="utf-8") if meta.exists() else ""
     markdown, html_title = fetcher.fetch(location)
