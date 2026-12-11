@@ -165,7 +165,8 @@ there are few groups, free text otherwise. Apply it by running `discover` again 
 case aside, or, written `=URL`, the page at exactly that URL alone; repeatable) until the pages
 in scope are what the user meant: `in_scope_pages` lists them (the
 first 60; `pages_file` holds every page with its `in_scope` flag). The run remembers the scope: a
-later `discover` without those flags keeps it, and `--reset-scope` clears it.
+later `discover` without those flags keeps it, and `--reset-scope` clears it. Filters an earlier
+version of this script saved keep reading as text, `=` included, until a flag replaces them.
 
 ### Other document formats
 
@@ -606,7 +607,10 @@ the Console shows what the run used.
   well, or leave such records out, then write again with `--shared-sources-keyed`, once every
   collision `prepare` lists in `shared_sources_file` is checked: it releases every such chunk that
   write sends, for that write alone, and a later `write` without it holds them again.
-  `--repeated-paths-keyed` does not release them. `status` counts them.
+  `--repeated-paths-keyed` does not release them. `status` counts them. A held chunk with a
+  `cause` collides with a page compared only because a write an earlier version logged by its chunk
+  alone names no page (`shared_sources_untraced` in `prepare`): that write may have stored records
+  under any page's source, so the hold stays on the safe side, released the same way.
 - **`held_cut_changed`** — a chunk is part of a section too long for one chunk, and cutting that
   section changes what the parser reads in it, or a boundary cuts the chunk off from raw HTML an
   earlier chunk opens (a textarea or a comment running on past a section's end), so it would read a
@@ -633,16 +637,20 @@ the Console shows what the run used.
   set of earlier writes: every one
   of them under `earlier_writes`, with the number of chunks they hold (`chunks_held`); a page
   whose chunks are held by different sets (a chunk that kept its id and was sent after some of
-  them) is listed once per set. Check each, and name
-  the ones found by those ids (`--chunks earlier0,earlier1`), never a chunk, since naming a chunk
-  records none of them and lists them under `earlier_writes_to_name`; the page stays held until
+  them) is listed once per set. A chunk's own write that may have landed is listed among them,
+  under the chunk's id. Check each, and name
+  the ones found by those ids (`--chunks earlier0,earlier1`): naming a chunk records only its own
+  write, when it is listed there, and otherwise records none and lists them under
+  `earlier_writes_to_name`; the page stays held until
   each is settled. [Check whether each landed](#checking-what-is-stored), and settle it:
   - **found** → `write --chunks <ids> --instance <id> --mark-stored`, naming the one instance
     the check covered; it sends nothing and stops the chunk coming up again (an earlier text's
     write is recorded as stored, and the next `write` sends the new text);
   - **clearly not found** in a full listing → check once more after the `--status-timeout` wait
     has passed (a write that left late can still land), then send it with
-    `write --chunks <ids> --resend-unknown`;
+    `write --chunks <ids> --resend-unknown`. That covers only the writes checked before it ran: a
+    write it finds `unknown` while it runs (one it followed, still in flight before) is reported
+    and not sent, its reason saying so; check that one too, then run the same command again;
   - **the check cannot settle it** (a listing that may be incomplete) → ask the user, saying a
     resend may store it twice.
 
@@ -708,7 +716,12 @@ Summarise: instances (name and id), chunks written, how many questions answered,
 proposed fixes. Offer to connect the instances for later sessions — the plugin's `connect` skill
 records the binding, and `xmemcli instance setup <id>` prints the MCP entry. The run directory
 stays: when the docs change, run `discover` on the same sources (the saved scope applies),
-`prepare --refresh`, and `write --all`; only chunks whose text changed are written again. A
+`prepare --refresh`, and `write --all`; only chunks whose text changed are written again. In a run
+an earlier version of this script prepared and wrote, every chunk's text changes once, since this
+version writes each section's `Section path:` line into it: `prepare` then reports
+`earlier_version_writes`, and the next `write --all` sends every written chunk again. Before that
+write, key every type keyed on nothing its records state on values they state, or leave its
+records out (Keys, above), since a rewrite does not take back what was stored. A
 changed chunk with a heading path its page repeats, or from a page sharing its source, is held as
 on the first run: if the keys were settled without such a value, key the section- or
 source-keyed types on a value their records state as well (Keys, above; check the change with
