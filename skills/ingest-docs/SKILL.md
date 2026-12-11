@@ -224,8 +224,10 @@ as one ([Keys](#keys-settle-them-in-the-pilot)); the report shows 20 of them, an
 too long for one chunk whose cut would change what the parser reads in them (a table's rows, inline
 code, a code block or a heading, by its text and whether a list or a quote holds it, as with code inside
 a list inside a quote, text read as a heading once a cut starts a line with it, or a list item's heading
-a cut leaves outside the item); `write` holds every chunk of such a
-section under `held_cut_changed`, below (the report shows 20, with
+a cut leaves outside the item), and sections with a chunk a boundary cuts off from raw HTML an
+earlier chunk opens (a textarea or a comment running on past a section's end), so it would read a
+heading tag that HTML holds as a heading; `write` holds every chunk of a section a cut changes, and
+each such chunk, under `held_cut_changed`, below (the report shows 20, with
 `sections_a_cut_would_change_count`). Leave `--max-chars` alone unless the pilot gives a reason.
 
 ## 4. Question analysis
@@ -606,10 +608,13 @@ the Console shows what the run used.
   write sends, for that write alone, and a later `write` without it holds them again.
   `--repeated-paths-keyed` does not release them. `status` counts them.
 - **`held_cut_changed`** — a chunk is part of a section too long for one chunk, and cutting that
-  section changes what the parser reads in it (`sections_a_cut_would_change` in `prepare`): it was
+  section changes what the parser reads in it, or a boundary cuts the chunk off from raw HTML an
+  earlier chunk opens (a textarea or a comment running on past a section's end), so it would read a
+  heading tag that HTML holds as a heading (`sections_a_cut_would_change` in `prepare`): it was
   not sent, whatever the write was told (`held_cut_changed_count`, `held_cut_changed_next`). Split
-  the section on its page under headings of its own, or raise `--max-chars` so it fits one chunk,
-  then `prepare` again. No flag releases them. `status` counts them.
+  the section on its page under headings of its own, close such an element in the section that
+  opens it, or raise `--max-chars` so the text fits one chunk, then `prepare` again. No flag releases them.
+  `status` counts them.
 - **`pending`** — still processing when the wait ran out; the same command checks them again
   without resending. A write of an earlier text of a chunk (a refresh changed it) is followed the
   same way before the new text is sent, so two writes of one chunk never run at once.
