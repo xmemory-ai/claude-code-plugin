@@ -136,6 +136,15 @@ if command == "write-status":
     # Only a write sent long ago (its id starts 11111111-) is too old to look up; a write sent now is found.
     if mode == "old_status_not_found" and write_id.startswith("11111111-"):
         out({"write_id": write_id, "write_status": "not_found"})
+    # Only a write sent before this run (its id starts 22222222-) was refused or failed; a write sent now is stored, or,
+    # under an `_else_pending` mode, still being processed.
+    if mode in ("old_refused", "old_refused_else_pending") and write_id.startswith("22222222-"):
+        out({"write_id": write_id, "write_status": "failed", "error": {
+            "code": "VALIDATION_ERROR", "message": REFUSAL, "details": {"rejection": REJECTION}}}, 3)
+    if mode in ("old_fail_status", "old_fail_status_else_pending") and write_id.startswith("22222222-"):
+        out({"write_id": write_id, "write_status": "failed", "error_detail": "extraction failed"})
+    if mode in ("old_refused_else_pending", "old_fail_status_else_pending"):
+        out({"write_id": write_id, "write_status": "extracting", "timed_out": True}, 5)
     # Only a write sent long ago is too old to look up; any other is still being processed.
     if mode == "old_status_not_found_else_pending":
         if write_id.startswith("11111111-"):
@@ -1965,6 +1974,47 @@ class DiscoveryTests(unittest.TestCase):
         ingest.apply_scope(pages, ["=https://d.example/api"], [])
         self.assertEqual([p["in_scope"] for p in pages], [False, True, False])
 
+    def test_without_its_parser_library_a_markdown_page_names_both_ways_to_install_it(self) -> None:
+        ingest.markdown_parser.cache_clear()
+        try:
+            with mock.patch.dict(sys.modules, {"markdown_it": None}), self.assertRaises(RuntimeError) as raised:
+                ingest.markdown_parser()
+        finally:
+            ingest.markdown_parser.cache_clear()
+        self.assertIn("uv run", str(raised.exception))
+        self.assertIn("pip install", str(raised.exception))
+
+    def test_a_scope_saved_before_exact_urls_keeps_its_meaning_on_a_refresh(self) -> None:
+        # An earlier version read every filter as text, `=` included: a saved exclude of `=draft` leaves out each page
+        # whose URL, group or title holds that text. A refresh reads it so still, by `discover` or by a `prepare` that
+        # replaces the other list, until a command replaces it; a list given since reads `=URL` as one exact page.
+        with tempfile.TemporaryDirectory() as tmp:
+            docs = Path(tmp, "docs")
+            docs.mkdir()
+            (docs / "plain.md").write_text("# Plain\n\ntext\n")
+            (docs / "status=draft.md").write_text("# Status\n\ntext\n")
+            run_dir = os.path.join(tmp, "run")
+            run_main(["discover", str(docs), "--run", run_dir])
+            config_path = Path(run_dir, "run.json")
+            config = json.loads(config_path.read_text())
+            config.update({"include": [], "exclude": ["=draft"]})
+            config.pop("filters_with_exact_urls", None)
+            config_path.write_text(json.dumps(config))
+            _, again = run_main(["discover", str(docs), "--run", run_dir])
+            self.assertEqual(again["in_scope"], 1, again)
+            self.assertTrue(again["in_scope_pages"][0].endswith("plain.md"), again)
+            run_main(["prepare", "--run", run_dir, "--include", ".md"])
+            pages = sorted(ingest.read_jsonl(Path(run_dir, "pages.jsonl")), key=lambda p: p["url"])
+            self.assertEqual([p["in_scope"] for p in pages], [True, False])
+            _, later = run_main(["discover", str(docs), "--run", run_dir])
+            self.assertEqual(later["in_scope"], 1, later)
+            # Replaced, the excludes read `=URL` as one exact page, on every refresh after.
+            _, replaced = run_main(["discover", str(docs), "--run", run_dir, "--exclude", "=" + pages[1]["url"]])
+            _, kept = run_main(["discover", str(docs), "--run", run_dir])
+            self.assertEqual((replaced["in_scope"], kept["in_scope"]), (1, 1))
+            _, missed = run_main(["discover", str(docs), "--run", run_dir, "--exclude", "=draft"])
+            self.assertEqual(missed["in_scope"], 2)
+
 
 class HtmlTests(unittest.TestCase):
     def test_main_content_headings_lists_code_and_tables(self) -> None:
@@ -2822,6 +2872,7 @@ class WriteLoopTests(unittest.TestCase):
         # A chunk's own write in flight is followed before its page's hold decides the chunk. Once that write has
         # ended, stored, refused, too old to look up or failed, the page's earlier write that may have landed still
         # holds the chunk, as `status` says: the report lists it by its id, as a check needs it, and the write exits 1.
+        # One too old to look up may have landed as well, so it is listed beside it, under the chunk's own id.
         for mode in ("ok", "refused", "status_not_found", "fail_status"):
             with self.subTest(mode):
                 self.setUp()
@@ -2834,8 +2885,8 @@ class WriteLoopTests(unittest.TestCase):
                 ])
                 self.mode(mode)
                 code, report = self.write("--chunks", kept["id"], "--status-timeout", "1")
-                self.assertEqual((code, [e.get("earlier_writes") for e in report["unknown"]]), (1, [["earlier0"]]),
-                                 report)
+                listed = [kept["id"], "earlier0"] if mode == "status_not_found" else ["earlier0"]
+                self.assertEqual((code, [e.get("earlier_writes") for e in report["unknown"]]), (1, [listed]), report)
                 # The earlier write holds both chunks of the page.
                 _, status = run_main(["status", "--run", self.run_dir])
                 self.assertEqual(status["instances"][INSTANCE]["unknown"], 2, status)
@@ -2862,6 +2913,151 @@ class WriteLoopTests(unittest.TestCase):
         held_copies = report["instances"][INSTANCE]["held_repeated_path"]
         self.assertEqual((code, earlier_writes, held_copies), (1, [["earlier0"]], 1), report)
         self.assertEqual(self.calls("--no-wait"), 0, report)
+
+    def test_a_write_this_write_finds_unknown_waits_on_its_own_check_even_under_resend_unknown(self) -> None:
+        # A chunk's write may have landed; a check found it absent and --resend-unknown sent the text again, and that
+        # resend was still in flight when a later `prepare` gave the chunk other text under the same id. The next
+        # write follows the resend first and finds it too old to look up: it may have landed, and the check that
+        # allowed the first resend covered another write. So the --resend-unknown given to that write, targeted, of a
+        # sibling or in bulk, sends nothing of the page beside it and reports it, saying it needs a check of its own; a
+        # plain write holds it too, --force sends anyway, and a later --resend-unknown, once that check is done, sends.
+        resend = "11111111-1111-4111-8111-000000000000"
+        cases = {
+            "targeted": (("--chunks", "@kept", "--resend-unknown"), 0),
+            "a sibling": (("--chunks", "@sibling", "--resend-unknown"), 0),
+            "in bulk": (("--all", "--resend-unknown"), "others"),
+            "plain": (("--chunks", "@kept"), 0),
+            "forced": (("--chunks", "@kept", "--force"), 1),
+        }
+        for label, (selection, sends) in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                rows, kept, sibling = self.two_part_beta()
+                then = {"at": "then", "instance": INSTANCE, "chunk": kept["id"], "hash": "1" * 64, "url": kept["url"]}
+                ingest.append_log(Path(self.run_dir, "state.jsonl"), [
+                    {**then, "status": "sending"},
+                    {**then, "status": "unknown", "error": ingest.MAY_HAVE_LANDED},
+                    {**then, "status": "sending"},
+                    {**then, "status": "queued", "write_id": resend},
+                ])
+                others = len([row for row in rows if "beta" not in row["url"]])
+                self.mode("old_status_not_found")
+                named = {"@kept": kept["id"], "@sibling": sibling["id"]}
+                command = [named.get(a, a) for a in selection]
+                code, report = self.write(*command)
+                self.assertIn(resend, self.polled(), report)
+                self.assertEqual(self.calls("--no-wait"), others if sends == "others" else sends, report)
+                if sends != 1:
+                    reasons = [e["error"] for e in report["unknown"]]
+                    self.assertTrue(reasons, report)
+                    if "--resend-unknown" in selection:
+                        self.assertTrue(all(ingest.FOUND_NOW in reason for reason in reasons), report)
+                if label == "targeted":
+                    # Checked since, and found absent: the same command now sends the chunk.
+                    code, report = self.write(*command)
+                    self.assertEqual((code, self.calls("--no-wait")), (0, 1), report)
+                self.tearDown()
+
+    def test_a_chunk_s_own_write_that_may_have_landed_is_listed_beside_its_page_s_earlier_writes(self) -> None:
+        # Both chunks of a page were sent and their answers lost, the first of other text than the manifest gives it
+        # now or of its text, and the second of earlier text under its id. The second's write holds the first, and so
+        # does the first's own: a write naming the first, or both, lists both by their ids, so a check settles each and
+        # no resend sends the first past its own write unchecked. --mark-stored naming the first records its own write
+        # alone, and the page stays held, listing the second, until that one is settled too.
+        for own_text in ("an earlier text", "its text"):
+            with self.subTest(own_text):
+                self.setUp()
+                _, first, second = self.two_part_beta()
+                first_hash = "1" * 64 if own_text == "an earlier text" else first["hash"]
+                ingest.append_log(Path(self.run_dir, "state.jsonl"), [
+                    {"at": "then", "instance": INSTANCE, "chunk": c["id"], "hash": h, "url": c["url"],
+                     "status": "sending"}
+                    for c, h in ((first, first_hash), (second, "2" * 64))
+                ])
+                for selection in ((first["id"],), (first["id"], second["id"])):
+                    _, report = self.write("--chunks", ",".join(selection))
+                    listed = [e.get("earlier_writes") for e in report["unknown"] if e["chunk"] == first["id"]]
+                    self.assertEqual(listed, [[first["id"], second["id"]]], report)
+                code, marked = run_main(["write", "--run", self.run_dir, "--instance", INSTANCE, "--chunks",
+                                         first["id"], "--mark-stored"])
+                self.assertEqual((code, [m["chunk"] for m in marked["marked_stored"]]), (0, [first["id"]]), marked)
+                _, report = self.write("--chunks", first["id"])
+                self.assertEqual([e.get("earlier_writes") for e in report["unknown"]], [[second["id"]]], report)
+                self.assertEqual(self.calls("--no-wait"), 0, report)
+                self.tearDown()
+
+    def test_a_followed_write_s_refusal_or_failure_is_reported_beside_the_hold_that_decides_its_chunk(self) -> None:
+        # A chunk's own write in flight is followed under its page's hold, or its write of an earlier text under the id
+        # it kept is followed before the chunk is decided. Refused or failed, that end is reported, a refusal with the
+        # records it names, beside the page's hold that decides the chunk now, and nothing is sent.
+        for mode, listed in (("refused", "refused"), ("fail_status", "failures")):
+            for own_text in (True, False):
+                with self.subTest(mode=mode, own_text=own_text):
+                    self.setUp()
+                    _, kept, _ = self.two_part_beta()
+                    ingest.append_log(Path(self.run_dir, "state.jsonl"), [
+                        {"at": "then", "instance": INSTANCE, "chunk": kept["id"],
+                         "hash": kept["hash"] if own_text else "1" * 64, "url": kept["url"], "status": "queued",
+                         "write_id": "22222222-2222-4222-8222-000000000000"},
+                        {"at": "then", "instance": INSTANCE, "chunk": "earlier0", "hash": "3" * 64, "url": kept["url"],
+                         "status": "sending"},
+                    ])
+                    self.mode(mode)
+                    code, report = self.write("--chunks", kept["id"], "--status-timeout", "1")
+                    ends = [e for e in report[listed] if e["chunk"] == kept["id"]]
+                    holds = [e.get("earlier_writes") for e in report["unknown"]]
+                    self.assertEqual((code, len(ends), self.calls("--no-wait")), (1, 1, 0), report)
+                    self.assertTrue(holds and all("earlier0" in ids for ids in holds), report)
+                    if mode == "refused":
+                        self.assertEqual([r["status"] for r in ends[0]["records_to_fix"]], ["incomplete"], report)
+                    self.tearDown()
+
+    def test_a_followed_write_of_text_no_chunk_gives_now_is_reported_only_beside_a_hold_of_its_page(self) -> None:
+        # A chunk's write of an earlier text under the id it kept is followed before the chunk is decided, and is
+        # refused or fails. That text is no chunk's now: where nothing holds the page's chunks, the chunk's current
+        # text is sent and stored, or is still on its way when the status wait runs out, and the write exits 0 with that
+        # end only logged. Where a hold keeps a chunk of the page back, its sibling's standing refusal here, the end is
+        # reported beside it.
+        for mode, listed, status in (("old_refused", "refused", "refused"), ("old_fail_status", "failures", "failed")):
+            for sibling_held, fresh_pending in ((False, False), (True, False), (False, True)):
+                with self.subTest(mode=mode, sibling_held=sibling_held, fresh_pending=fresh_pending):
+                    self.setUp()
+                    _, kept, sibling = self.two_part_beta()
+                    rows = [{"at": "then", "instance": INSTANCE, "chunk": kept["id"], "hash": "1" * 64,
+                             "url": kept["url"], "status": "queued", "write_id": "22222222-2222-4222-8222-000000000000"}]
+                    if sibling_held:
+                        rows.append({"at": "then", "instance": INSTANCE, "chunk": sibling["id"],
+                                     "hash": sibling["hash"], "url": sibling["url"], "status": "refused",
+                                     "write_id": "33333333-3333-4333-8333-000000000000", "error": ingest.REFUSED})
+                    ingest.append_log(Path(self.run_dir, "state.jsonl"), rows)
+                    self.mode(f"{mode}_else_pending" if fresh_pending else mode)
+                    code, report = self.write("--chunks", f"{kept['id']},{sibling['id']}", "--status-timeout", "1")
+                    ends = [e for e in report[listed] if e["chunk"] == kept["id"]]
+                    counts = report["instances"][INSTANCE]
+                    self.assertEqual(self.calls("--no-wait"), 1 if sibling_held else 2, report)
+                    sent = "pending" if fresh_pending else "completed"
+                    if sibling_held:
+                        self.assertEqual((code, len(ends)), (1, 1), report)
+                    else:
+                        self.assertEqual((code, ends, counts[sent], counts[status]), (0, [], 2, 0), report)
+                    self.tearDown()
+
+    def test_a_run_an_earlier_version_prepared_and_wrote_is_reported_as_sent_again_in_full(self) -> None:
+        # This version writes each section's `Section path:` line into its chunks, so in a run an earlier version
+        # prepared, which has no record of its chunk ids' pages, every chunk reads as changed. Once that run was
+        # written, `prepare` says the next `write --all` sends each written chunk again, and what to settle first; a run
+        # never written, and one this version prepared before, get no such note.
+        pages = Path(self.run_dir, "chunk_pages.json")
+        pages.unlink()
+        _, prepared = run_main(["prepare", "--run", self.run_dir])
+        self.assertNotIn("earlier_version_writes", prepared)
+        self.write("--all")
+        pages.unlink()
+        _, prepared = run_main(["prepare", "--run", self.run_dir])
+        self.assertEqual(prepared.get("earlier_version_writes"), 3, prepared)
+        self.assertIn("Section path:", prepared.get("earlier_version_writes_next", ""), prepared)
+        _, again = run_main(["prepare", "--run", self.run_dir])
+        self.assertNotIn("earlier_version_writes", again)
 
     def polled(self) -> set[str]:
         """The write ids the fake was asked the status of."""
@@ -2961,7 +3157,7 @@ class WriteLoopTests(unittest.TestCase):
     def test_a_text_s_standing_refusal_still_holds_after_a_followed_write_of_another_text_ends(self) -> None:
         # The chunk's v1 is refused, v2 is queued, then the page goes back to v1's very words: the next write follows
         # v2 to its own refusal and then decides v1 as any write does, so v1's refusal still stands and it is not sent
-        # again until --resend-refused.
+        # again until --resend-refused. Both refusals are reported: v2's, which the write followed, beside v1's.
         v1 = self.beta_as(10)
         self.mode("refused")
         self.write("--chunks", v1["id"])
@@ -2971,7 +3167,8 @@ class WriteLoopTests(unittest.TestCase):
         self.assertEqual(self.beta_as(10)["hash"], v1["hash"])
         self.mode("refused")
         code, report = self.write("--chunks", v1["id"], "--status-timeout", "1")
-        self.assertEqual((code, report["instances"][INSTANCE]["refused"]), (1, 1))
+        self.assertEqual((code, report["instances"][INSTANCE]["refused"]), (1, 2))
+        self.assertEqual([e["chunk"] for e in report["refused"]], [v1["id"], v1["id"]], report)
         self.assertEqual(self.calls("--no-wait"), 2)
         self.mode("ok")
         code, report = self.write("--chunks", v1["id"], "--resend-refused")
@@ -3585,7 +3782,8 @@ class WriteLoopTests(unittest.TestCase):
         # An older version logged each write by its chunk id, with no URL. Such a write may have stored records under
         # its page's source all the same: its page is found from the chunk id wherever the run still records it, and
         # while any such write stays unresolved, every page discovered, in scope or not, is compared. Two pages never
-        # written that share a source, one of them left out, tell the ways apart: only that last comparison counts them.
+        # written that share a source, one of them left out, tell the ways apart: only that last comparison counts them,
+        # and `prepare` and the hold say that a write logged by its chunk alone brings such a collision in.
         stages = ("through the run's chunk pages", "through the manifest the upgrade replaces", "with neither left")
         for stage in stages:
             with self.subTest(stage):
@@ -3606,10 +3804,18 @@ class WriteLoopTests(unittest.TestCase):
                                    ("https://e.example/notes", "# Notes\n\nOther text.\n"))
                 _, prepared = run_main(["prepare", "--run", self.run_dir, "--exclude", "=https://d.example/API",
                                         "--exclude", "=https://e.example/Notes"])
-                held = 2 if stage == "with neither left" else 1
+                untraced = stage == "with neither left"
+                held = 2 if untraced else 1
                 self.assertEqual(prepared["pages_sharing_a_source"], held)
+                groups = [sorted(urls) for urls in prepared.get("shared_sources_untraced", [])]
+                self.assertEqual(sorted(groups), sorted([
+                    ["https://d.example/API", "https://d.example/api"],
+                    ["https://e.example/Notes", "https://e.example/notes"],
+                ]) if untraced else [], prepared)
                 code, report = self.write("--all")
                 self.assertEqual((code, report["instances"][INSTANCE]["held_shared_source"]), (1, held))
+                causes = [entry.get("cause") for entry in report["held_shared_source"]]
+                self.assertEqual(causes, [ingest.UNTRACED_SOURCE] * held if untraced else [None], report)
                 self.tearDown()
 
     def test_a_source_whose_writes_were_all_refused_does_not_collide_after_it_leaves_the_pages(self) -> None:
