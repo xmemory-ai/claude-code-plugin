@@ -26,21 +26,42 @@ answering questions from what was saved earlier.
 - **`write_async`** — the preferred write path. Enqueue a write and continue immediately; it
   finishes on its own within seconds. Handles create / update / delete intent expressed in
   natural language ("John no longer works at Acme", "her email changed to x@y", "forget the
-  Friday meeting"). There is no separate update or delete tool. You do **not** need to confirm
-  it landed — do not read back to verify.
-- **`write`** — synchronous write. Use **only** when you must read the same data back in the
-  same turn (e.g. "record these scores and tell me the average"). Wanting to confirm success
-  is not such a case.
+  Friday meeting"). There is no separate update or delete tool. Do not read the data back to
+  verify it; when the outcome matters, check `write_status` once (see below).
+- **`write`** — synchronous write. Use it when you must read the same data back in the same turn
+  (e.g. "record these scores and tell me the average"), or when a record you save may lack one of
+  its key fields, so a refusal comes back at once.
 - **`read`** — query the instance in natural language: factual lookups, aggregations,
   listings, and traversals across stored relations. A read that returns nothing is more useful
   than a skipped one, so attempt the read even if the question looks outside the schema.
-- **`write_status`** — diagnostic only — check once whether a specific async write landed, and how
-  long it took. `queued`, `processing`, `extracting`, `extracted` and `applying` all mean it is
-  still in flight. Reach for it when a read that should contain written data comes
-  back unexpectedly empty, or when the user explicitly asks whether a write landed.
+- **`write_status`** — check once whether a specific async write landed, and how long it took;
+  never poll it. `queued`, `processing`, `extracting`, `extracted` and `applying` all mean it is
+  still in flight, and `failed` carries the reason, such as a refusal. Reach for it when the
+  outcome matters: the user asks whether a write landed, or a read that should contain written
+  data comes back unexpectedly empty.
 - **`get_instance_id`**, **`get_instance_schema`** — return the connected instance's ID and its
   object/field/relation schema. Use `get_instance_schema` when you need to know what shapes the
   instance can store before answering a schema question.
+
+### A write states each record's key
+
+Each record a write names is identified by its key fields (each object's `primary_key` in
+`get_instance_schema`; check it before writing a record of a type you have not written yet). State
+all of them, and for a new record a usable value for each required field, unless its declared
+default gives one; an update may leave a required field out, but not clear one unless a later
+change in the write gives it a value again or deletes the record. A null, or a blank that is not
+one of the field's allowed values, is no value, whether the write gives it or the schema declares
+it as the default. A write that breaks this is refused whole and
+nothing of it is stored (a drop-mode scoped write leaves out a record its scope does not name; the
+rest of the write must still meet these rules, or all of it is refused):
+`write` answers with status `rejected`, an `error` that gives a line with
+its fix for each of up to 20 incomplete records, and under `rejection` up to 100 such records with a
+count of any more; for `write_async`,
+`write_status` reports it `failed` with that error. Ask the user for what is missing, or leave that
+record out, and send the whole write again; do not resend it unchanged before fixing what the
+refusal names. When
+you cannot state every key field of what you save (a person known only by first name), use
+`write`, so a refusal comes back at once.
 
 ### Advanced — schema evolution
 
@@ -63,8 +84,8 @@ the instance lacks the feature; the `doctor` skill shows what the key holds.
 
 ## How to use
 
-1. To remember something, call `write_async` with the user's information in natural language.
-   Just continue afterward — the write persists reliably.
+1. To remember something, call `write_async` with the user's information in natural language,
+   then continue; check `write_status` once when the outcome matters (see Tools).
 2. To answer from memory, call `read` with the user's question phrased naturally.
 3. Keep the user's framing accurate: xmemory stores **their** data in xmemory's backend; it is
    not the agent's built-in memory and cannot see anything the user has not written to the

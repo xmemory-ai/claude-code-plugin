@@ -39,14 +39,15 @@ Two facts drive the design:
 
 This skill includes [`scripts/ingest.py`](scripts/ingest.py). Resolve that linked resource to its
 absolute installed path; it is `<ingest>` below. Run it with `uv`, which provides Python and the
-script's pinned HTML parser libraries (its lockfile `ingest.py.lock` sits beside it):
+script's pinned parser libraries (its lockfile `ingest.py.lock` sits beside it):
 
 ```bash
 uv run <ingest> <command> ...
 ```
 
-Without `uv`, `python3 <ingest> ...` (3.9 or newer) works for Markdown and plain-text sources;
-an HTML page then fails with a message saying to run it with `uv run`.
+Without `uv`, `python3 <ingest> ...` (3.9 or newer) works for Markdown and plain-text sources
+once `markdown-it-py` is installed for that Python; an HTML page then fails with a message saying
+to run it with `uv run`.
 
 Every command prints one JSON document on stdout and progress lines on stderr. Everything a run
 produces — fetched pages, chunks, the manifest, the write log — lives in its **run directory**.
@@ -59,7 +60,7 @@ unless it is already there: a local ignore that is never committed, so nothing a
 | `discover SOURCE... --run DIR` | Lists the pages a source offers, grouped; sends nothing to xmemory |
 | `prepare --run DIR` | Fetches the pages in scope, converts them to Markdown, splits them into chunks, writes `manifest.jsonl` |
 | `sample --run DIR --questions FILE` | Picks the chunks that best match each question |
-| `write --run DIR --instance ID... (--chunks IDS \| --all) [--sync]` | Writes chunks to every listed instance through xmemcli; `--sync` waits for each write and reports what it stored (the pilot, and any rewrite you want to inspect); `--force`, `--resend-unknown` and `--mark-stored` are explained where they are used |
+| `write --run DIR --instance ID... (--chunks IDS \| --all) [--sync]` | Writes chunks to every listed instance through xmemcli; `--sync` waits for each write and reports what it stored (the pilot, and any rewrite you want to inspect); `--force`, `--resend-unknown`, `--resend-refused`, `--repeated-paths-keyed`, `--shared-sources-keyed` and `--mark-stored` are explained where they are used |
 | `status --run DIR` | What has been written, per instance |
 | `ask --run DIR --instance ID... --questions FILE` | Runs the questions through `xmemcli read` |
 
@@ -129,7 +130,8 @@ organisation has no default API role yet, xmemory sets it. Meanwhile, sign in wi
 page.
 
 Then check `uv --version`. When `uv` is missing, ask to install it — `xmemcli` is usually
-installed with it — or, for sources that are all Markdown, use `python3` 3.9 or newer.
+installed with it — or, for sources that are all Markdown, use `python3` 3.9 or newer with
+`markdown-it-py` installed for it.
 
 ## 2. Inputs
 
@@ -159,8 +161,9 @@ uv run <ingest> discover <source>... --run <run>
 
 Show the groups (name, page count, examples) and ask which are in scope — a multi-select when
 there are few groups, free text otherwise. Apply it by running `discover` again with
-`--include TEXT` / `--exclude TEXT` (each matches a substring of a page's URL, group or title;
-repeatable) until the pages in scope are what the user meant: `in_scope_pages` lists them (the
+`--include TEXT` / `--exclude TEXT` (each matches a substring of a page's URL, group or title,
+case aside, or, written `=URL`, the page at exactly that URL alone; repeatable) until the pages
+in scope are what the user meant: `in_scope_pages` lists them (the
 first 60; `pages_file` holds every page with its `in_scope` flag). The run remembers the scope: a
 later `discover` without those flags keeps it, and `--reset-scope` clears it.
 
@@ -194,18 +197,38 @@ uv run <ingest> prepare --run <run>
 Nothing is sent to xmemory here. The script splits each page on its headings — one chunk per
 page when it fits, else per section, else per subsection — packs small neighbouring sections
 together, and caps chunks at 6,000 characters. It never splits a table row (a long table is cut
-between rows with its header repeated), and keeps a code block whole unless it alone runs past
-18,000 characters, when it is cut between lines. Every chunk starts with its context:
+between rows with its header repeated), and keeps a code block whole, one inside a list or a
+quote included, unless it alone runs past 18,000 characters, when it is cut between lines. Every
+chunk starts with its context:
 
 ```
 Page: <title> > Section: <path>
 Source: <url>
 ```
 
+and keeps the page's text as written, headings included, with a `Section path: <path>` line
+above each heading: the section's full heading path, every heading above it counted. The text
+before the page's first heading has the path `(before any heading)`.
+
 Report pages loaded, pages that failed (and why — a JavaScript-rendered or signed-in page cannot
 be fetched), the chunk count and sizes. On Windows, a chunk listed under `too_long_for_windows`
-cannot be passed to the CLI: shorten that section in the source before writing. Leave `--max-chars` alone unless the pilot gives a
-reason.
+cannot be passed to the CLI: shorten that section in the source before writing. Report
+`pages_repeating_a_heading_path` too, with a few of its `repeated_heading_paths`: the pages that use
+one heading path for more than one section, which the keys below must allow for (the report shows
+20; the file `repeated_paths_file` lists every such page with every such path, and a write passing
+`--repeated-paths-keyed` sends every such chunk it selects that is due, so check every listed path
+before acknowledging a `write --all`), and
+`pages_sharing_a_source` with its `shared_sources`: pages whose `Source:` lines xmemory may read
+as one ([Keys](#keys-settle-them-in-the-pilot)); the report shows 20 of them, and the file
+`shared_sources_file` lists every one with every page. Report `sections_a_cut_would_change` too: sections
+too long for one chunk whose cut would change what the parser reads in them (a table's rows, inline
+code, a code block or a heading, by its text and whether a list or a quote holds it, as with code inside
+a list inside a quote, text read as a heading once a cut starts a line with it, or a list item's heading
+a cut leaves outside the item), and sections with a chunk a boundary cuts off from raw HTML an
+earlier chunk opens (a textarea or a comment running on past a section's end), so it would read a
+heading tag that HTML holds as a heading; `write` holds every chunk of a section a cut changes, and
+each such chunk, under `held_cut_changed`, below (the report shows 20, with
+`sections_a_cut_would_change_count`). Leave `--max-chars` alone unless the pilot gives a reason.
 
 ## 4. Question analysis
 
@@ -258,19 +281,75 @@ Write one XMD file per instance, `<run>/<instance-slug>.xmd.yml`:
 
 A primary key is a **unique constraint**: two mentions with the same key values are one record.
 
-- **Key only on values the docs always state.** Records are matched by their key, so a record
-  stored without its key value is matched with every other one stored without it. Key only on
+- **Key only on values the docs always state.** Records are matched by their key, and a write
+  with a record that leaves out a key value is refused whole: nothing of its chunk is stored, and
+  `write` holds the chunk as `refused`. Key only on
   values that are stated *every* time the thing is mentioned — a product code, an endpoint path, a version number,
   a command name — and mark those fields `required: true`. Use a composite key when one value is
   not unique alone (`[product, version]`).
-- **No reliable key → `primary_key: []`.** Records then stay separate, and a thing described in
-  several sections may appear more than once.
-- **Settle keys in the pilot.** A key can always be relaxed later. Adding one, or making one
-  stricter, needs the stored records to be distinct under the new key — `xmemcli schema dry-run`
-  says whether they are. A documentation corpus mentions the same things in many sections, so the
-  pilot is the easy moment to get keys right: while an instance holds only a handful of sections,
-  a key change costs no more than a fresh pilot instance.
-- Never add a key or a generated id just so an object can take part in a relation.
+- **Every object needs a key.** When no single value is stated every time, key on the
+  combination that is (`[product, version]`). For a thing a section of a page introduces, with no
+  such value, key on where it is introduced, `[source_url, section]`, two required text fields
+  described as:
+  - `source_url`: the chunk's `Source:` line, as written (two pages whose `Source:` lines differ
+    only in case, accents or other signs xmemory reads alike, `/API` and `/api` or `/rate–limits`
+    and `/rate-limits`, read as one to xmemory: `prepare` lists them under `shared_sources` and
+    `write` holds their chunks under `held_shared_source`, below; so are pages whose sources
+    differ in punctuation alone, `/v1.10` and `/v11.0`, which xmemory may tell apart, and a page
+    whose source reads as one the run wrote before, though that page failed to load or left the
+    scope since; if two are
+    one page, leave all but one out with `--exclude =URL`, its exact URL, and prepare again,
+    repeating the run's earlier excludes with it, since a new `--exclude` replaces them; if they
+    are different pages, key every type keyed on the source, a page record keyed on its URL
+    included, on a value its records state as well, or leave such records out, then pass
+    `--shared-sources-keyed` on the write that sends them, once every collision in
+    `shared_sources_file` is checked);
+  - `section`: the section the thing sits in, as the chunk names it: the nearest `Section path:`
+    line above it in the chunk's text, without that label (the chunk writes one above every
+    heading, a thing the heading itself names included, above the text before the page's first
+    heading, `(before any heading)`, at the start of a part that begins inside a section, and again
+    after any of the page's own text that reads like one, a line of a paragraph, list, quote or
+    table included, with the section's full path, `Install > API > Limits > Mobile > Examples`). A
+    `Section path:` line counts only when it stands on a line of its own and a blank line or the
+    line `(This heading path appears more than once on this page.)` follows it, as every line the
+    chunk writes does; one inside a code block, a quote, a list or a table, or in a heading's own
+    text, is the page's text, never the section. A heading inside a list item or a quote, or an HTML
+    heading element (`<h2>`) anywhere in the page, opens no path of its own, so its section's path
+    counts as repeated (below).
+    A heading's own title is not enough: two sections of one page often share one
+    (`Mobile > Examples` and `Desktop > Examples`).
+
+  This key suits only a type that one section introduces at most once. When a section can
+  introduce several things of the type (two limits in one `Examples` section), add the value
+  that tells them apart, such as the thing's name (`[source_url, section, name]`). Records keyed
+  this way stay separate per section, so a thing described in several sections may appear more
+  than once.
+
+  A page can also use one heading path for two sections (two `Limits > Examples`), or two that
+  xmemory may match as one key (`Łódź` and `Lodz`; paths are compared with case, accents,
+  spacing and punctuation aside, more loosely than xmemory compares keys). Each such section's
+  path line is followed by the line `(This heading path appears more than once on this page.)`
+  in the chunk, and `prepare` reports those pages. A page whose own text reads like a path line
+  (`Section path: …` in an example, a list, a table or a heading, under any markup) is treated
+  the same way: the path it names counts as repeated, and the chunk holding that text is held too. The path cannot tell
+  such sections apart, and neither can their order on the page, which changes when the page
+  does. Where the corpus repeats a path, key any type keyed on its section on a value its
+  records state as well, such as the thing's name (`[source_url, section, name]`), marked
+  `required: true`. A write with a record that
+  states no such value is refused whole, with a fix line for that record: nothing of the chunk is
+  stored, and `write` holds it. Change the description so extraction leaves such a record out,
+  then `--resend-refused`: that section's thing is left out, rather than stored under another
+  section's key, and the chunk's other records are stored. `write` holds every chunk with a
+  repeated path unless that `write` is told the keys allow for it: pass `--repeated-paths-keyed`
+  once the keys are settled so. Nothing is remembered: it releases those chunks for that write's
+  `--instance`s alone, and a later `write` without it holds them again, so pass it on a later
+  `write` only while the keys still allow for repeated paths.
+- **Settle keys in the pilot.** A key can never be removed later, and changing one needs the
+  stored records to be distinct under the new key — `xmemcli schema dry-run` says whether they
+  are. A documentation corpus mentions the same things in many sections, so the pilot is the
+  easy moment to get keys right: while an instance holds only a handful of sections, a key change
+  costs no more than a fresh pilot instance.
+- Never add a generated id just to link records: a relation links them without one.
 - **A keyed record collects every section that mentions it.** Each write that names a keyed
   record can set its fields, and the latest value stands. On an object many sections mention —
   a product, an API endpoint, a command — keep to fields the docs state the same way wherever
@@ -351,6 +430,12 @@ than one, use the cluster chosen at validation (step 5). On an instance-limit er
 say the plan's limit is reached, point at the Console, and stop — never delete anything to make
 room.
 
+If the create is refused because an object has no primary key, give that object one by the key
+rules above and create again. Key fields are always stored as required, and the create may warn
+that it made some required: mark every key field `required: true` in
+`<run>/<instance-slug>.xmd.yml`, so the file matches the instance whether or not a warning was
+shown.
+
 Then write the pilot chunks for real to every chosen instance, waiting for each:
 
 ```bash
@@ -377,8 +462,24 @@ Check, and say what you see:
   clearly holds the answer is inconclusive — [check what is stored](#checking-what-is-stored)
   for that answer; only when it is missing is a description too narrow. A record with
   `report_error` landed but its report could not be read: look at that write in the Console.
-- **`came out without its key`** — a keyed object was extracted without its key value, so it
-  would be matched with others like it. Fix the key or the description that should fill it.
+- **`came out without its key`** — a keyed object was extracted without a key value; the server
+  refuses such a write (`refused`, below). Fix the key or the description that should fill it.
+- **`refused`** — nothing of that write was stored: a record extracted from the chunk leaves out a
+  key part, is a new record left without a usable value for a required field once its declared
+  defaults and the write's changes are applied, or would clear a required field with no later
+  change in the write giving it a value again or deleting the record (an update that leaves a
+  required field out keeps the stored value; a null, or a blank that is not one of the field's
+  allowed values, is no value, whether the write gives it or the schema declares it as the
+  default). The report
+  lists the chunk under
+  `refused` with the server's message, which gives a line with its fix for each of up to 20
+  incomplete records, and those records under `records_to_fix` (up to 100 a write, with
+  `more_incomplete_records` counting the rest), each with what is `missing` and what it
+  `would_clear`. A key part or required field the chunk states needs a description that makes
+  extraction state it; one the docs do not state every time the thing is mentioned does not belong
+  in the key, or should not be required (see [Keys](#keys-settle-them-in-the-pilot)). A required
+  field a record would clear needs a description that gives it a value or leaves it out, so the
+  stored value stays.
 - **`merged_field_conflicts`** — the server merged records whose values disagree: the key may be
   too coarse. Other `server_notes` buckets are counts for information.
 - **`overwrote … value(s)`** — a write changed a record an earlier chunk wrote, and the warning
@@ -449,8 +550,8 @@ already sent finish on the server, and the same command picks them up without se
 again. That includes a background task the client stopped at a time limit, with no report:
 run the same command again. Only one `write` or `prepare` runs per run directory at a time.
 
-When it ends, report per instance: `completed`, `already_written`, `failed`, `pending`,
-`unknown`, `not_attempted`, and `stopped` if set. The bulk write does not count tokens per write;
+When it ends, report per instance: `completed`, `already_written`, `failed`, `refused`,
+`pending`, `unknown`, `not_attempted`, and `stopped` if set. The bulk write does not count tokens per write;
 the Console shows what the run used.
 
 - **Quota** (`stopped: quota exhausted…`) — say which limit; the same command resumes after the
@@ -459,17 +560,86 @@ the Console shows what the run used.
   it answers; the write that was leaving when it stopped comes back as `unknown`, settled as
   below.
 - **`failed`** — list the chunk ids and errors; the same command retries them. A write that keeps
-  failing with the same error needs a look at that one chunk.
+  failing with the same error needs a look at that one chunk. One whose file no longer matches the
+  manifest, as after a `prepare` that stopped before it finished, is not sent; once `prepare` runs
+  again, it is written or held like any other chunk.
+- **`refused`** — nothing of that write was stored: a record extracted from the chunk leaves out a
+  key part, is a new record left without a usable value for a required field once its declared
+  defaults and the write's changes are applied, or would clear a required field with no later
+  change in the write giving it a value again or deleting the record (an update that leaves a
+  required field out keeps the stored value; a null, or a blank that is not one of the field's
+  allowed values, is no value, whether the write gives it or the schema declares it as the
+  default). The report
+  lists them under
+  `refused`, including those held from earlier runs, with the server's message (a line with its
+  fix for each of up to 20 incomplete records) and those records under `records_to_fix`; it lists
+  at most 20 chunks, `refused_count` gives how many there are, and the run's state log (`log` in
+  the report) holds every one, so work through them all. Apart from that, the server lists up to
+  100 incomplete records a write: a chunk with more gives `more_incomplete_records`, the count it
+  did not list. A refused chunk is held: it is not sent again on its own while its text
+  is unchanged. For each record it names:
+  - **the chunk states what is missing** → the description that should carry it is too narrow:
+    propose the fix as in [step 8](#8-verify), then send the chunk again with
+    `write --chunks <ids> --resend-refused`;
+  - **the chunk does not state it** → fix the description so extraction leaves such a record out,
+    then `--resend-refused`; to store that record anyway, ask the user for what is missing and
+    write it by its whole key with a structured write, as in [step 8](#8-verify);
+  - **a record would clear a required field** (`would_clear`) → fix the description so extraction
+    gives that field a value, or leaves it out to keep the stored one, then `--resend-refused`, so
+    the record's other values are stored with it.
+- **`held_repeated_path`** — a chunk holds a heading path its page uses for more than one section,
+  and the write was not told the keys allow for that: it was not sent. The report lists up to
+  20 under `held_repeated_path`, with `held_repeated_path_count` and what to do in
+  `held_repeated_path_next`. Key every type keyed on its section on a value its records state as
+  well ([Keys](#keys-settle-them-in-the-pilot); check the change with `xmemcli schema dry-run`),
+  checking every page and path `repeated_paths_file` lists, then write again with
+  `--repeated-paths-keyed`. Nothing is remembered: it releases them for
+  that write alone, and a later `write` without it holds them again. `status` counts them.
+- **`held_shared_source`** — a chunk comes from a page whose `Source:` line xmemory may read as
+  another page's (`shared_sources` in `prepare`), and the write was not told the keys keep such
+  pages apart: it was not sent (`held_shared_source_count`,
+  `held_shared_source_next`). One page twice → `--exclude =URL`, with the run's earlier excludes,
+  which it replaces; that alone ends the hold when the run never wrote the page left out. When it
+  did, its stored records are that same page's, under a source xmemory reads as the kept one's, so
+  pass `--shared-sources-keyed` on the write that sends the kept page;
+  different pages → key every source-keyed type on a value its records state as
+  well, or leave such records out, then write again with `--shared-sources-keyed`, once every
+  collision `prepare` lists in `shared_sources_file` is checked: it releases every such chunk that
+  write sends, for that write alone, and a later `write` without it holds them again.
+  `--repeated-paths-keyed` does not release them. `status` counts them.
+- **`held_cut_changed`** — a chunk is part of a section too long for one chunk, and cutting that
+  section changes what the parser reads in it, or a boundary cuts the chunk off from raw HTML an
+  earlier chunk opens (a textarea or a comment running on past a section's end), so it would read a
+  heading tag that HTML holds as a heading (`sections_a_cut_would_change` in `prepare`): it was
+  not sent, whatever the write was told (`held_cut_changed_count`, `held_cut_changed_next`). Split
+  the section on its page under headings of its own, close such an element in the section that
+  opens it, or raise `--max-chars` so the text fits one chunk, then `prepare` again. No flag releases them.
+  `status` counts them.
 - **`pending`** — still processing when the wait ran out; the same command checks them again
-  without resending.
+  without resending. A write of an earlier text of a chunk (a refresh changed it) is followed the
+  same way before the new text is sent, so two writes of one chunk never run at once.
 - **`unknown`** — the script could not confirm the outcome (for example, the connection dropped
   before the answer arrived), or the write is too old for its status to be looked up. It may
   already be stored, so it is not sent again on its own. (`failed` means it was certainly not
-  stored.)
+  stored.) A chunk whose earlier text's write is unknown is held the same way, and its new text
+  is not sent beside it: settling it below settles that earlier write. Check that one against a
+  value only the earlier text held (the page as it stood then), never the chunk file, which now
+  holds the new text; with no such value at hand, the check cannot settle it.
   The report lists each under `unknown` with its chunk and reason, including those held back
-  from earlier runs. [Check whether each landed](#checking-what-is-stored), and settle it:
+  from earlier runs (`unknown_count` says how many there are; past the first 50, a write naming
+  some with `--chunks` lists theirs). Writes of a page's text a later `prepare` no longer gives,
+  under chunk ids it replaced or under one it kept for other text, hold each of its chunks, also
+  after a write of a chunk itself was followed to its end, and are listed once per instance and
+  set of earlier writes: every one
+  of them under `earlier_writes`, with the number of chunks they hold (`chunks_held`); a page
+  whose chunks are held by different sets (a chunk that kept its id and was sent after some of
+  them) is listed once per set. Check each, and name
+  the ones found by those ids (`--chunks earlier0,earlier1`), never a chunk, since naming a chunk
+  records none of them and lists them under `earlier_writes_to_name`; the page stays held until
+  each is settled. [Check whether each landed](#checking-what-is-stored), and settle it:
   - **found** → `write --chunks <ids> --instance <id> --mark-stored`, naming the one instance
-    the check covered; it sends nothing and stops the chunk coming up again;
+    the check covered; it sends nothing and stops the chunk coming up again (an earlier text's
+    write is recorded as stored, and the next `write` sends the new text);
   - **clearly not found** in a full listing → check once more after the `--status-timeout` wait
     has passed (a write that left late can still land), then send it with
     `write --chunks <ids> --resend-unknown`;
@@ -516,8 +686,9 @@ the type that should hold it.
   `xmemcli --json --instance-id <id> write --mutations-file <file>`. To remove one record, run
   `xmemcli --json --instance-id <id> write --delete '<Type>:<key field>=<value>'` (a composite
   key as `'<Type>:<field>=<value>,<field>=<value>'`; a value with a comma in it needs a `delete`
-  entry, `{"key": {...}}`, in a mutations file instead); a record of an unkeyed type is named by
-  its id instead, `'<Type>:<xuid>'`. Always pass `--instance-id`.
+  entry, `{"key": {...}}`, in a mutations file instead); a record of a type without a key is
+  named by the values it holds, a `delete` entry `{"match": {"<field>": "<value>"}}` in a
+  mutations file. Always pass `--instance-id`.
   Show the exact change and get the user's approval first, and fix the description that led to
   it, so a later rewrite does not bring it back.
 
@@ -534,9 +705,14 @@ version stored: unkeyed records may now appear twice.
 ## Finish
 
 Summarise: instances (name and id), chunks written, how many questions answered, the gaps and
-proposed fixes. Offer to connect the instances for later sessions — the plugin's `connect`
-skill records the binding, and `xmemcli instance setup <id>` prints the MCP entry. The run
-directory stays: when the docs change, run `discover` on the same sources (the saved scope
-applies), `prepare --refresh`, and `write --all`; only chunks whose text changed are written
-again. Records from sections that were removed, and the earlier values of changed ones that the
-new text does not overwrite, stay in the instance.
+proposed fixes. Offer to connect the instances for later sessions — the plugin's `connect` skill
+records the binding, and `xmemcli instance setup <id>` prints the MCP entry. The run directory
+stays: when the docs change, run `discover` on the same sources (the saved scope applies),
+`prepare --refresh`, and `write --all`; only chunks whose text changed are written again. A
+changed chunk with a heading path its page repeats, or from a page sharing its source, is held as
+on the first run: if the keys were settled without such a value, key the section- or
+source-keyed types on a value their records state as well (Keys, above; check the change with
+`xmemcli schema dry-run`), then write again with `--repeated-paths-keyed` or
+`--shared-sources-keyed`, as on every `write` that sends such chunks. Records from sections that
+were removed, and the earlier values of changed ones that the new text does not overwrite, stay
+in the instance.

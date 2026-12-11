@@ -200,9 +200,10 @@ written in batches. Nothing is created or written without your go-ahead.
 The heavy lifting is a bundled script, `skills/ingest-docs/scripts/ingest.py`: it fetches the
 pages, splits them by section into chunks that name their page and source, writes them through
 `xmemcli`, and keeps a log so a rerun skips what already landed and a changed section is written
-again. It runs with `uv`, which installs its pinned HTML parser libraries (BeautifulSoup, lxml and
-markdownify, locked with hashes in `ingest.py.lock`) on first use; without `uv`, plain Python 3.9
-or newer handles Markdown sources. `xmemcli` 2.0.0 or newer must be installed and
+again. It runs with `uv`, which installs its pinned parser libraries (markdown-it-py for Markdown;
+BeautifulSoup, lxml and markdownify for HTML; all locked with hashes in `ingest.py.lock`) on first
+use; without `uv`, plain Python 3.9 or newer handles Markdown sources once markdown-it-py is
+installed for it. `xmemcli` 2.0.0 or newer must be installed and
 signed in, or given a key through `XMEM_API_KEY`. Each run keeps its files in a run directory (`xmemory-ingest/<name>` by default)
 under the working directory.
 
@@ -279,9 +280,9 @@ permission; `get_instance_schema`, `get_setup_instructions`, `list_schema_migrat
 | Tool | What it does |
 |---|---|
 | `write_async` | Preferred write path — save create/update/delete intent in natural language; returns immediately. |
-| `write` | Synchronous write; use only when you must read the same data back in the same turn. |
+| `write` | Synchronous write; use it when you must read the same data back in the same turn, or when a record may lack one of its key fields, so a refusal comes back at once. |
 | `read` | Query the instance in natural language (lookups, aggregations, listings, traversals). |
-| `write_status` | Diagnostic only — check once whether a specific async write landed, and how long it took. `queued`, `processing`, `extracting`, `extracted` and `applying` all mean it is still in flight. |
+| `write_status` | Check once, when the outcome matters, whether a specific async write landed, and how long it took; never poll it. `queued`, `processing`, `extracting`, `extracted` and `applying` all mean it is still in flight; `failed` carries the reason, such as a refusal. |
 | `get_instance_id` | Return the instance ID for the current session. |
 | `get_instance_schema` | Return the instance's object/field/relation schema. |
 | `get_context_pack` | Return the instance's session-start context. |

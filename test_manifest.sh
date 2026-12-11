@@ -89,5 +89,17 @@ else
     no "manifests agree on one version" "claude=$claude_v codex=$codex_v marketplace=$market_v"
 fi
 
+# --- the verification guide checks the two section-key clauses ------------------------
+# A type keyed on its page and section needs a value its records state as well both where one section introduces
+# several things and where two sections share one full heading path: the guide asks the verifier to check each.
+
+verifying=$(tr '\n' ' ' < skills/VERIFYING.md | tr -s ' ')
+for phrase in "where a section introduces several" "where two sections share one full heading path"; do
+    case "$verifying" in
+        *"$phrase"*) ok "VERIFYING.md checks keys $phrase" ;;
+        *) no "VERIFYING.md checks keys $phrase" "skills/VERIFYING.md does not ask for it" ;;
+    esac
+done
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
