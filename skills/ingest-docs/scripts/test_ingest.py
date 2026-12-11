@@ -1632,6 +1632,40 @@ class SizeCutTests(unittest.TestCase):
                         self.assertNotIn("## Other", "".join(c.body for c in chunks if c is not other))
                         self.assertEqual([c.cut_changed for c in chunks], [held and c is other for c in chunks])
 
+    def test_a_list_item_s_fence_left_open_at_a_chunk_s_end_holds_no_chunk(self) -> None:
+        # A fence a list item leaves open runs to the item's end: read whole, the page gives its code the blank line
+        # after it, while the chunk that ends with it, sent as its own blocks, ends the code at its last line. The
+        # chunk is read back against its own blocks for what Markdown reads in it, so it is not held, as with the fence
+        # closed.
+        words = "Plans list their seats and limits on the settings page for each member of the team. " * 3
+        for closing in ("", "  ```\n"):
+            with self.subTest(closed=bool(closing)):
+                markdown = (
+                    f"# Guide\n\n## A\n\n{words}\n\n- Run it:\n\n  ```bash\n  make install\n{closing}\n"
+                    f"## B\n\n{words}\n"
+                )
+                _, chunks = ingest.chunk_page(markdown, "", 500)
+                self.assertGreater(len(chunks), 1)
+                self.assertEqual({c.cut_changed for c in chunks}, {False})
+
+    def test_a_boundary_that_has_another_heading_tag_read_in_a_tag_s_place_holds_the_chunk(self) -> None:
+        # An element an earlier section opens holds one heading tag as its text, and the page reads the next as a
+        # heading; the chunk cut off from that opening reads the first as a heading and, inside an element or a comment
+        # it opens itself, the second as text, in other blocks or in one. Both read one heading, but not the same one:
+        # each heading tag the HTML holds is read by its block and whether it opens a heading, and the chunk is held.
+        words = "Plans list their seats and limits on the settings page for each member of the team. " * 3
+        for name, tail in (
+            ("xmp", "<h2>Fake</h2><xmp>\n\n<div></textarea></div>\n\n<h2>Real</h2>\n\n<div></xmp></div>\n"),
+            ("comment", "<h2>Fake</h2><div><!--\n\n<div></textarea></div>\n\n<h2>Real</h2>\n\n<div>--></div>\n"),
+            ("one block", "<h2>Fake</h2><xmp></textarea><h2>Real</h2></xmp>\n"),
+        ):
+            with self.subTest(name):
+                markdown = f"# Guide\n\n## Plans\n\n{words}\n\n<div><textarea>\n\n## Other\n\n{words}\n\n{tail}"
+                _, chunks = ingest.chunk_page(markdown, "", 500)
+                [other] = [c for c in chunks if "Real" in c.body]
+                self.assertIn("Fake", other.body)
+                self.assertEqual([c.cut_changed for c in chunks], [c is other for c in chunks])
+
     def test_a_path_line_that_opens_an_element_is_read_above_the_part_it_heads(self) -> None:
         # A heading that opens an element whose content a browser reads as text, closed further on its page, opens it in
         # the section's path line too: a later part a size cut makes is read under that line, as it is sent, so the
