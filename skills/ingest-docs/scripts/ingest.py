@@ -99,10 +99,12 @@ REPEATED_PATH_NEXT = (
 CUT_CHANGED_NEXT = (
     "these chunks are parts of a section too long for one chunk, and cutting it changes what the parser reads in it "
     "(a table's rows, inline code, a code block or a heading, as for code inside a list inside a quote, text read as "
-    "a heading once a cut starts a line with it, or a list item's heading a cut leaves outside the item): sent, they "
-    "would store that content changed. Split the section "
-    "on its page under headings of its own, or raise --max-chars so it fits one chunk, then prepare again; no flag "
-    "releases them as they are"
+    "a heading once a cut starts a line with it, or a list item's heading a cut leaves outside the item), or a "
+    "boundary cuts them off from raw HTML an earlier chunk opens (a textarea or a comment running on past a "
+    "section's end), so they would read a heading tag that HTML holds as a heading: sent, they would store that "
+    "content changed. Split the section on its page under headings of its own, close such an element in the section "
+    "that opens it, or raise --max-chars so the text fits one chunk, then prepare again; no flag releases them as "
+    "they are"
 )
 # What to do about a chunk held for a source it shares with another page; the report carries it when there is one.
 SHARED_SOURCE_NEXT = (
@@ -965,6 +967,9 @@ class Block:
     # lines, and the columns its marker and its content start at (`list_items`); in a piece cut from the block, an item
     # opened above the piece has a first line below 0, and the piece's lines it holds are set out of it (`set_out`).
     items: tuple[tuple[int, int, int, int], ...] = ()
+    # Its place among its page's blocks (`chunk_page`), which a piece cut from it keeps (`expand_oversize`): a chunk is
+    # read back against how its page reads the blocks it holds (`chunks_read_otherwise`).
+    page_at: int = -1
 
     @property
     def opens(self) -> bool:
@@ -1040,7 +1045,7 @@ class HeadingFinder(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.text = text
         self.line_starts = [0, *(match.end() for match in re.finditer("\n", text))]
-        self.headings: list[int] = []
+        self.headings: list[tuple[int, str]] = []
         self.inert_at = 0
         self.feed(text)
 
@@ -1055,7 +1060,7 @@ class HeadingFinder(HTMLParser):
             self.inert_at = self.position()
             self.set_cdata_mode(tag)
         elif re.fullmatch(r"h[1-6]", tag):
-            self.headings.append(self.position())
+            self.headings.append((self.position(), self.get_starttag_text() or tag))
 
     def parse_comment(self, i: int, report: bool = True) -> int:
         # An empty comment (`<!-->`, `<!--->`) ends where it starts, as a browser and Python 3.14 read it: earlier
@@ -1070,13 +1075,13 @@ class HeadingFinder(HTMLParser):
         return len(self.text) - len(self.rawdata) if self.rawdata else None
 
 
-def html_headings(tokens: list[Any]) -> set[int]:
-    """The tokens, by `id`, that are raw HTML holding a heading element, which renders as a heading but opens no
-    section of the page's path; a tag in code is code, not HTML. The page's raw HTML is read in order by one reader,
-    so an inert element's text runs on to its end tag across the blank lines that cut it into several blocks, and a
-    heading tag inside an inline textarea is its text. An inert element, a comment or a tag the page never closes
-    (prose naming `<textarea>` or `<script>`) carries nothing past the HTML that opens it: the rest is read again
-    without it."""
+def html_headings(tokens: list[Any]) -> list[tuple[int, str]]:
+    """The heading elements raw HTML holds, in order, each by the `id` of its token and its start tag: one renders as
+    a heading but opens no section of the page's path; a tag in code is code, not HTML. The page's raw HTML is read in
+    order by one reader, so an inert element's text runs on to its end tag across the blank lines that cut it into
+    several blocks, and a heading tag inside an inline textarea is its text. An inert element, a comment or a tag the
+    page never closes (prose naming `<textarea>` or `<script>`) carries nothing past the HTML that opens it: the rest
+    is read again without it."""
     fragments = [
         (id(token), fragment)
         for token in tokens
@@ -1088,14 +1093,14 @@ def html_headings(tokens: list[Any]) -> set[int]:
             else []
         )
     ]
-    found: set[int] = set()
+    found: list[tuple[int, str]] = []
     start = 0
     while start < len(fragments):
         rest = fragments[start:]
         # Where each fragment ends in the HTML read: a tag is in the first fragment that ends past its offset.
         ends = list(itertools.accumulate(len(fragment) for _, fragment in rest))
         finder = HeadingFinder("".join(fragment for _, fragment in rest))
-        found.update(rest[bisect.bisect_right(ends, at)][0] for at in finder.headings)
+        found.extend((rest[bisect.bisect_right(ends, at)][0], tag) for at, tag in finder.headings)
         opened = finder.left_open()
         if opened is None:
             break
@@ -1150,7 +1155,7 @@ def parse_blocks(markdown: str) -> list[Block]:
     lines = markdown.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     tokens = markdown_parser().parse("\n".join(lines))
     blocks: list[Block] = []
-    html_heading = html_headings(tokens)
+    html_heading = {token for token, _ in html_headings(tokens)}
 
     def text_lines(start: int, end: int) -> None:
         run: list[str] = []
@@ -1518,10 +1523,15 @@ def split_unit(unit: Unit, max_chars: int) -> list[Unit]:
     if unit.length <= max_chars:
         return [unit]
     parts = pack_blocks(unit.blocks, max_chars)
-    # Each part is read back as it is sent: a cut that leaves the parser reading other table rows, inline code, code or
-    # headings (a list item's heading left outside the item included) in the parts than in the section holds every part
-    # (`Unit.cut_changed`) rather than send it changed.
-    changed = reads_otherwise(unit.blocks, parts, code_cut=True)
+    # Each part is read back as it is sent, a later one that starts inside its section under the section's path line
+    # (`chunk_page`): a cut that leaves the parser reading other table rows, inline code, code or headings (a list
+    # item's heading left outside the item, or a heading tag an element's text holds read as a heading, included) in
+    # the parts than in the section holds every part (`Unit.cut_changed`) rather than send it changed.
+    markers = [
+        f"{SECTION_PATH}{path_of(part[0])}" if n and part[0].kind != "heading" and not part[0].generated else ""
+        for n, part in enumerate(parts)
+    ]
+    changed = reads_otherwise(parsed_values(join_blocks(unit.blocks)), parts, markers=markers, code_cut=True)
     if len(parts) == 1:
         return [Unit(unit.path, parts[0], cut_changed=changed)]
     # Each part's breadcrumb is the heading path of the block it starts with.
@@ -1829,20 +1839,40 @@ def line_code_spans(lines: list[str], apart: set[int], opening: set[int]) -> dic
     return spans
 
 
-ParsedValues = tuple[list[tuple[str, ...]], set[tuple[str, ...]], list[str], list[str], list[tuple[str, str, bool]]]
+MarkdownValues = tuple[
+    list[tuple[str, ...]], set[tuple[str, ...]], list[str], list[str], list[tuple[str, str, bool]]
+]
+ParsedValues = tuple[
+    list[tuple[str, ...]], set[tuple[str, ...]], list[str], list[str], list[tuple[str, str, bool]], list[str]
+]
 
 
 # An HTML `<pre>` element opening: code the parser leaves as raw HTML.
 PRE_TAG = re.compile(r"<pre[\s>]", re.IGNORECASE)
 
 
-def parsed_values(text: str) -> ParsedValues:
+def parsed_values(text: str, marker: str = "") -> ParsedValues:
     """What the parser reads in ``text`` that a cut must leave as it is: its tables' body rows in order, their header
     rows, the inline code outside them, its code blocks, an HTML `<pre>` block among them, each by content and
     ending in a line break, as a fence the page leaves open at its end is read too, and its headings by tag, text and
     whether a list or a quote holds them, so text a cut would start a line with is still read as text, and a heading
-    a list item holds stays in it, never a heading of the page that the page does not hold.
+    a list item holds stays in it, never a heading of the page that the page does not hold, and the heading elements
+    its raw HTML holds (`html_headings`) by start tag, as a browser reads them after ``marker``, the section path
+    line sent above the text, which may open or close an element whose content is text: so a heading tag an
+    element or a comment holds as its text stays text. The marker's own heading elements are left out.
     A header row's inline code is its header's: each part of a table cut by size repeats the header."""
+    tokens = markdown_parser().parse(text)
+    html = [tag for _, tag in html_headings(tokens)]
+    if marker:
+        own = len(html_headings(markdown_parser().parse(marker)))
+        html = [tag for _, tag in html_headings(markdown_parser().parse(f"{marker}\n\n{text}"))][own:]
+    body, head, spans, code, headings = token_values(tokens)
+    return body, head, spans, code, headings, html
+
+
+def token_values(tokens: list[Any]) -> MarkdownValues:
+    """What the parser reads in ``tokens`` that a cut must leave as it is (`parsed_values`), raw HTML's heading
+    elements aside."""
     body: list[tuple[str, ...]] = []
     head: set[tuple[str, ...]] = set()
     spans: list[str] = []
@@ -1850,7 +1880,6 @@ def parsed_values(text: str) -> ParsedValues:
     headings: list[tuple[str, str, bool]] = []
     in_head = False
     row: list[str] | None = None
-    tokens = markdown_parser().parse(text)
     for n, token in enumerate(tokens):
         if token.type == "heading_open":
             # A heading's text is the inline token right after its opening one.
@@ -1875,29 +1904,76 @@ def parsed_values(text: str) -> ParsedValues:
     return body, head, spans, code, headings
 
 
-def reads_otherwise(whole: list[Block], parts: list[list[Block]], *, code_cut: bool = False) -> bool:
-    """Whether ``parts``, each read as it is sent (`join_blocks`), give the parser other table body rows, header rows,
-    inline code, code or headings than ``whole`` does. With ``code_cut``, code cut between its lines into consecutive
-    blocks (`expand_oversize`) reads as the code it was cut from, by its text in order."""
-    body, head, spans, code, headings = parsed_values(join_blocks(whole))
-    read = [parsed_values(join_blocks(part)) for part in parts]
-    codes = [c for _, _, _, cs, _ in read for c in cs]
+def reads_otherwise(
+    whole: ParsedValues, parts: list[list[Block]], *, markers: list[str], code_cut: bool = False
+) -> bool:
+    """Whether ``parts``, each read as it is sent (`join_blocks`) under the section path line ``markers`` gives it
+    (none when empty), give the parser other table body rows, header rows, inline code, code or headings, raw HTML's
+    heading elements included, than ``whole``, what it reads in the blocks they were cut from (`parsed_values`).
+    With ``code_cut``, code cut between its lines into consecutive blocks (`expand_oversize`) reads as the code it
+    was cut from, by its text in order."""
+    body, head, spans, code, headings, html = whole
+    read = [parsed_values(join_blocks(part), marker) for part, marker in zip(parts, markers)]
+    codes = [c for _, _, _, cs, *_ in read for c in cs]
     return (
         [row for rows, *_ in read for row in rows] != body
         or set().union(*(h for _, h, *_ in read)) != head
         or [s for _, _, ss, *_ in read for s in ss] != spans
         or ("".join(codes) != "".join(code) if code_cut else codes != code)
-        or [h for *_, hs in read for h in hs] != headings
+        or [h for *_, hs, _ in read for h in hs] != headings
+        or [t for *_, ts in read for t in ts] != html
     )
 
 
-def cut_at_quoted_lines(block: Block) -> list[Block]:
+def chunks_read_otherwise(page: list[Block], sent: list[tuple[list[Block], str]]) -> list[bool]:
+    """Whether each chunk, given by its blocks and the section path line sent above them (none when empty), reads as it
+    is sent otherwise than its page reads the same blocks (`reads_otherwise`). The page's blocks (`Block.page_at`) are
+    read whole and in order, as one reader reads them, so raw HTML an earlier block opens, an inert element or a
+    comment, holds the heading tags after it as its text up to its end, in whichever chunk they fall: a chunk a
+    boundary cuts off from the element's opening would read them as headings. Chunks that share a block a size cut
+    broke into pieces are read back together, against the blocks they hold between them."""
+    texts = [join_blocks([block]) for block in page]
+    # Each block's first line in the page as it is read, the blocks joined by one blank line (`join_blocks`).
+    starts = list(itertools.accumulate((len(block_text.split("\n")) + 1 for block_text in texts), initial=0))
+    tokens = markdown_parser().parse("\n\n".join(texts))
+    owned: list[list[Any]] = [[] for _ in page]
+    owner: dict[int, int] = {}
+    at = 0
+    for token in tokens:
+        # A token inside a block, or one closing it, belongs to the block whose top-level token opened last.
+        if token.level == 0 and token.map is not None:
+            at = bisect.bisect_right(starts, token.map[0]) - 1
+        owned[at].append(token)
+        owner[id(token)] = at
+    html: list[list[str]] = [[] for _ in page]
+    for token_id, tag in html_headings(tokens):
+        html[owner[token_id]].append(tag)
+    runs: list[list[int]] = []
+    for k, (blocks, _) in enumerate(sent):
+        if runs and blocks[0].page_at == sent[k - 1][0][-1].page_at:
+            runs[-1].append(k)
+        else:
+            runs.append([k])
+    otherwise = [False] * len(sent)
+    for run in runs:
+        held = range(sent[run[0]][0][0].page_at, sent[run[-1]][0][-1].page_at + 1)
+        body, head, spans, code, headings = token_values([token for n in held for token in owned[n]])
+        whole = (body, head, spans, code, headings, [tag for n in held for tag in html[n]])
+        changed = reads_otherwise(
+            whole, [sent[k][0] for k in run], markers=[sent[k][1] for k in run], code_cut=len(run) > 1
+        )
+        for k in run:
+            otherwise[k] = changed
+    return otherwise
+
+
+def cut_at_quoted_lines(block: Block, marker: str) -> list[Block]:
     """A paragraph, list, quote or table cut right after each of its lines, or each HTML line break, that ends what
     reads like a path line (`quoted_paths`, a label written over two lines included) when more of its text follows, so
     the section's own path line can be written between them (`assign_paths`). The code it holds is never cut: a label
     there is code. A table is never cut inside its header, and each later piece of it starts with the header again, its
     separator line included, so no data row is taken for one. Each piece keeps its section, and the code it holds by its
-    own lines."""
+    own lines. Each piece after the first is sent under ``marker``, the section's path line written above it."""
     if not quoted_paths(block.text, table_rows(block)):
         return [block]
     lines = block.text.split("\n")
@@ -1973,7 +2049,9 @@ def cut_at_quoted_lines(block: Block) -> list[Block]:
     # table's cells, inline code, a code block or a heading (a table that a piece leaves out of the lists and quotes
     # holding it, a backtick inside raw HTML taken to open code, heading syntax a piece would start a line with, a list
     # item's heading a piece leaves outside the item) is not made, and the section's path line follows the whole block.
-    if reads_otherwise([block], [[piece] for piece in pieces]):
+    if reads_otherwise(
+        parsed_values(join_blocks([block])), [[piece] for piece in pieces], markers=[""] + [marker] * (len(pieces) - 1)
+    ):
         return [block]
     return pieces
 
@@ -2017,14 +2095,17 @@ def assign_paths(blocks: list[Block]) -> list[str]:
         for path, weight in paths:
             counts[match_key(path)] = counts.get(match_key(path), 0) + weight
     repeated: dict[str, str] = {}
+
+    def path_line(block: Block) -> str:
+        line = f"{SECTION_PATH}{path_of(block)}"
+        return f"{line}\n{REPEATED_PATH_NOTE}" if counts[match_key(path_of(block))] > 1 else line
+
     for block, paths in named:
         for path, _ in paths:
             if counts[match_key(path)] > 1:
                 repeated.setdefault(match_key(path), path)
         if block.opens:
-            line = f"{SECTION_PATH}{path_of(block)}"
-            if counts[match_key(path_of(block))] > 1:
-                line += f"\n{REPEATED_PATH_NOTE}"
+            line = path_line(block)
             block.text = f"{line}\n\n{block.text}" if block.text else line
     # After the page's own text that reads like a path line, a heading's own included, the section's path line is
     # written again when more of the section follows, so the nearest path line above that text is the section's own
@@ -2035,17 +2116,16 @@ def assign_paths(blocks: list[Block]) -> list[str]:
         piece
         for block in blocks
         for piece in (
-            cut_at_quoted_lines(block) if block.kind in ("text", "table") and not block.generated else [block]
+            cut_at_quoted_lines(block, path_line(block))
+            if block.kind in ("text", "table") and not block.generated
+            else [block]
         )
     ]
     position = 0
     while position < len(blocks) - 1:
         block = blocks[position]
         if quotes_a_path(block) and not blocks[position + 1].opens:
-            line = f"{SECTION_PATH}{path_of(block)}"
-            if counts[match_key(path_of(block))] > 1:
-                line += f"\n{REPEATED_PATH_NOTE}"
-            blocks.insert(position + 1, Block("text", line, path=block.path, generated=True))
+            blocks.insert(position + 1, Block("text", path_line(block), path=block.path, generated=True))
             position += 1
         position += 1
     return list(repeated.values())
@@ -2057,7 +2137,8 @@ class Chunk(NamedTuple):
     # It holds a section whose heading path its page uses more than once (`assign_paths`): `write` holds such a chunk
     # until the instance's keys are said to allow for that.
     repeated: bool = False
-    # It holds part of a section a size cut changes (`Unit.cut_changed`): every write holds it.
+    # It holds part of a section a size cut changes (`Unit.cut_changed`), or it reads, as it is sent, otherwise than its
+    # page reads the blocks it holds (`chunks_read_otherwise`): every write holds it.
     cut_changed: bool = False
 
 
@@ -2080,6 +2161,8 @@ def chunk_page(
     if not blocks:
         return title, []
     repeats = assign_paths(blocks)
+    for at, block in enumerate(blocks):
+        block.page_at = at
     repeated_keys = {match_key(path) for path in repeats}
     section_keys = {match_key(path_of(b)) for b in blocks if b.kind == "heading"}
 
@@ -2094,7 +2177,7 @@ def chunk_page(
         if repeated is not None:
             repeated.extend(listed(path) for path in repeats)
         return title, [Chunk("", join_blocks(blocks), holds_repeat(blocks))]
-    chunks = []
+    sent: list[tuple[list[Unit], list[Block], str]] = []
     for group in pack_units(page_units(blocks, max_chars), max_chars):
         held = [b for unit in group for b in unit.blocks]
         # A cut through a long line can start a piece with what reads as the label though the page glued it to a word:
@@ -2103,16 +2186,28 @@ def chunk_page(
         for path in (p for b in held if not b.opens for p in quoted_paths(b.text, table_rows(b))):
             if not any(match_key(r).startswith(match_key(path)) for r in repeats):
                 repeats.append(path)
-        body = join_blocks(held)
         lead = held[0]
+        opening = ""
         if group[0].part is not None and group[0].part[0] > 1 and lead.kind != "heading" and not lead.generated:
             # A later part starts inside its section, under no path line: it opens with that section's path line, and
             # the note when the path repeats.
             opening = f"{SECTION_PATH}{path_of(lead)}"
             if match_key(path_of(lead)) in repeated_keys:
                 opening += f"\n{REPEATED_PATH_NOTE}"
-            body = f"{opening}\n\n{body}"
-        chunks.append(Chunk(section_label(group), body, holds_repeat(held), any(u.cut_changed for u in group)))
+        sent.append((group, held, opening))
+    # Each chunk is read back as it is sent against how its page reads the blocks it holds: one that reads otherwise,
+    # such as one a boundary cuts off from an element an earlier chunk opens, whose heading tags it would read as
+    # headings, is held as a section a size cut changes is.
+    otherwise = chunks_read_otherwise(blocks, [(held, opening) for _, held, opening in sent])
+    chunks = [
+        Chunk(
+            section_label(group),
+            f"{opening}\n\n{join_blocks(held)}" if opening else join_blocks(held),
+            holds_repeat(held),
+            changed or any(u.cut_changed for u in group),
+        )
+        for (group, held, opening), changed in zip(sent, otherwise)
+    ]
     if repeated is not None:
         repeated.extend(listed(path) for path in repeats)
     return title, chunks

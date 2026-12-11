@@ -1594,6 +1594,71 @@ class SizeCutTests(unittest.TestCase):
                 self.assertGreater(len(chunks), 1)
                 self.assertEqual({c.cut_changed for c in chunks}, {True})
 
+    def test_a_size_cut_between_an_inert_element_and_the_heading_tag_it_holds_holds_every_part(self) -> None:
+        # An HTML heading tag inside a textarea, an iframe, an xmp element or a comment is text and opens no section. A
+        # size cut between the element's opening and the tag would send the tag in a part that reads it as a heading,
+        # under the enclosing section's path line: every part is held. A cut that leaves the element whole holds none.
+        words = "Plans list their seats and limits on the settings page for each member of the team. " * 3
+        elements = (("<textarea>", "</textarea>"), ("<iframe>", "</iframe>"), ("<xmp>", "</xmp>"), ("<!--", "-->"))
+        for opener, closer in elements:
+            cuts = ((True, f"<div>{opener}\n\n{words}\n\n{words}"), (False, f"{words}\n\n{words}\n\n<div>{opener}"))
+            for held, text in cuts:
+                with self.subTest(opener, held=held):
+                    markdown = f"# Guide\n\n## Plans\n\n{text}\n\n<h2>Literal</h2>\n\n<div>{closer}</div>\n"
+                    _, chunks = ingest.chunk_page(markdown, "", 500)
+                    self.assertGreater(len(chunks), 1)
+                    self.assertEqual({c.cut_changed for c in chunks}, {held})
+
+    def test_a_boundary_inside_an_element_read_as_text_holds_the_chunk_that_reads_its_heading_tag(self) -> None:
+        # A heading Markdown reads inside an element whose content a browser reads as text (a textarea, an iframe,
+        # an xmp element or a comment) opens a section, and the chunk boundary before it cuts a heading tag the
+        # element holds further on off from the element's opening: read as it is sent, that chunk reads as a heading
+        # a tag the page reads as text. Each chunk is read back against how the page reads the same blocks, and one
+        # that reads otherwise is held; with the element closed before the boundary, none is.
+        words = "Plans list their seats and limits on the settings page for each member of the team. " * 3
+        elements = (("<textarea>", "</textarea>"), ("<iframe>", "</iframe>"), ("<xmp>", "</xmp>"), ("<!--", "-->"))
+        for opener, closer in elements:
+            for joint in ("", "\n"):
+                for held in (True, False):
+                    with self.subTest(opener, joint=joint, held=held):
+                        opening = f"<div>{joint}{opener}" + ("" if held else closer)
+                        closing = f"<div>{closer}</div>" if held else "<div></div>"
+                        markdown = (
+                            f"# Guide\n\n## Plans\n\n{words}\n\n{opening}\n\n## Other\n\n{words}\n\n"
+                            f"<h2>Literal</h2>\n\n{closing}\n"
+                        )
+                        _, chunks = ingest.chunk_page(markdown, "", 500)
+                        [other] = [c for c in chunks if "Literal" in c.body]
+                        self.assertNotIn("## Other", "".join(c.body for c in chunks if c is not other))
+                        self.assertEqual([c.cut_changed for c in chunks], [held and c is other for c in chunks])
+
+    def test_a_path_line_that_opens_an_element_is_read_above_the_part_it_heads(self) -> None:
+        # A heading that opens an element whose content a browser reads as text, closed further on its page, opens it in
+        # the section's path line too: a later part a size cut makes is read under that line, as it is sent, so the
+        # heading tag it holds is text there as on the page, and no part is held.
+        words = "Plans list their seats and limits on the settings page for each member of the team. " * 3
+        for opener, closer in (("<textarea>", "</textarea>"), ("<xmp>", "</xmp>")):
+            with self.subTest(opener):
+                markdown = (
+                    f"# Guide\n\n## Setup {opener}\n\n{words}\n\n{words}\n\n"
+                    f"<h2>Literal</h2>\n\n<div>{closer}</div>\n"
+                )
+                _, chunks = ingest.chunk_page(markdown, "", 500)
+                self.assertGreater(len(chunks), 1)
+                self.assertIn(f"Section path: Guide > Setup {opener}", chunks[-1].body)
+                self.assertIn("Literal", chunks[-1].body)
+                self.assertEqual({c.cut_changed for c in chunks}, {False})
+
+    def test_a_quoted_path_line_in_a_textarea_is_not_cut_off_from_the_heading_tag_it_holds(self) -> None:
+        # A cut after a quoted path line inside a textarea would send the heading tag the textarea holds further on in a
+        # piece of its own, under the section's path line, where it reads as a heading: the block is not cut there,
+        # and the chunk holding the tag is held.
+        words = "Plans list their seats and limits on the settings page for each member of the team. " * 3
+        text = f"Notes <textarea>\n{words}\nSection path: Guide > Other<br>\n{words} <h2>Literal</h2> more\n</textarea>"
+        _, chunks = ingest.chunk_page(f"# Guide\n\n## Plans\n\n{text}\n\nAfter.\n", "", 500)
+        held = [c.repeated or c.cut_changed for c in chunks if "<h2>Literal</h2>" in c.body]
+        self.assertEqual(held, [True], [c.body for c in chunks])
+
     def test_heading_syntax_after_a_quoted_path_line_stays_text(self) -> None:
         # Text the parser would read as a heading once a cut after a quoted path line starts a line with it, after an
         # HTML line break in prose, a list or a quote, or on the next line of a raw HTML block, is not cut off: it stays
