@@ -1548,14 +1548,19 @@ class SizeCutTests(unittest.TestCase):
                 self.assertEqual({c.cut_changed for c in chunks}, {held})
 
     def test_a_size_cut_that_keeps_a_table_or_code_as_it_was_holds_nothing(self) -> None:
-        # Each part of a table cut by size repeats its header, inline code in it included, and code cut between its
-        # lines is fenced again in each part, a fence the page leaves open at its end too: the parser reads the same
-        # rows, header, inline code and code in the parts, so none is held.
+        # Each part of a table cut by size repeats its header, inline code and the heading tags a comment in it holds
+        # included, and code cut between its lines is fenced again in each part, a fence the page leaves open at its end
+        # too: the parser reads the same rows, header, inline code and code in the parts, and a browser the same heading
+        # tags in the header, so none is held.
         rows = "\n".join(f"| widget-{i:04d} | {i} seats for each plan |" for i in range(400))
         code = "\n".join(f"line {i:04d} " + "x" * 45 for i in range(40))
         shapes = {
             "a table with inline code in its header": (
                 f"# Guide\n\n## Limits\n\n| `name` | Max |\n| --- | --- |\n{rows}\n", ingest.MAX_CHARS_DEFAULT
+            ),
+            "a table with a heading tag in a comment in its header": (
+                f"# Guide\n\n## Limits\n\n| Name <!-- <h2> --> | Max |\n| --- | --- |\n{rows}\n",
+                ingest.MAX_CHARS_DEFAULT,
             ),
             "a fence the page leaves open": ("# Big\n\n## Code\n\n```\n" + code + "\n", 500),
         }
@@ -1565,18 +1570,20 @@ class SizeCutTests(unittest.TestCase):
                 self.assertGreater(len(chunks), 1)
                 self.assertEqual({c.cut_changed for c in chunks}, {False})
 
-    def test_a_quoted_path_row_of_a_table_with_inline_code_in_its_header_is_followed_by_the_path(self) -> None:
+    def test_a_quoted_path_row_of_a_table_is_followed_by_the_path_whatever_its_header_holds(self) -> None:
         # A table row that reads like a path line is followed by the section's own path line, the table going on under
-        # its header again, whatever inline code that header holds.
-        markdown = (
-            "# Guide\n\n## Limits\n\n| `Name` | Path |\n| --- | --- |\n| n | Section path: Guide > A |\n| m | x |"
-            "\n\nAfter.\n"
-        )
-        _, chunks = ingest.chunk_page(markdown, "", 6000)
-        body = chunks[0].body
-        self.assertEqual(body.count("| `Name` | Path |"), 2, body)
-        between = body[body.index("| n | Section path: Guide > A |") : body.index("| m | x |")]
-        self.assertIn(f"\n{ingest.SECTION_PATH}Guide > Limits\n", between, body)
+        # its header again, whatever inline code that header holds, or heading tags a comment in it holds.
+        for header in ("| `Name` | Path |", "| Name <!-- <h2> --> | Path |"):
+            with self.subTest(header):
+                markdown = (
+                    f"# Guide\n\n## Limits\n\n{header}\n| --- | --- |\n| n | Section path: Guide > A |\n| m | x |"
+                    "\n\nAfter.\n"
+                )
+                _, chunks = ingest.chunk_page(markdown, "", 6000)
+                body = chunks[0].body
+                self.assertEqual(body.count(header), 2, body)
+                between = body[body.index("| n | Section path: Guide > A |") : body.index("| m | x |")]
+                self.assertIn(f"\n{ingest.SECTION_PATH}Guide > Limits\n", between, body)
 
     def test_a_size_cut_that_starts_a_part_with_heading_syntax_holds_every_part(self) -> None:
         # Text the parser reads as a heading only at the start of a line, there once a size cut falls right before it
@@ -1632,11 +1639,11 @@ class SizeCutTests(unittest.TestCase):
                         self.assertNotIn("## Other", "".join(c.body for c in chunks if c is not other))
                         self.assertEqual([c.cut_changed for c in chunks], [held and c is other for c in chunks])
 
-    def test_a_list_item_s_fence_left_open_at_a_chunk_s_end_holds_no_chunk(self) -> None:
+    def test_a_list_item_s_fence_left_open_at_a_section_s_end_holds_no_chunk(self) -> None:
         # A fence a list item leaves open runs to the item's end: read whole, the page gives its code the blank line
-        # after it, while the chunk that ends with it, sent as its own blocks, ends the code at its last line. The
-        # chunk is read back against its own blocks for what Markdown reads in it, so it is not held, as with the fence
-        # closed.
+        # after it, while the chunk a section's boundary ends right after it, sent as its own blocks, ends the code at
+        # its last line. The chunk is read back against its own blocks for what Markdown reads in it, so it is not
+        # held, as with the fence closed. (A size cut right after such a fence still holds its section.)
         words = "Plans list their seats and limits on the settings page for each member of the team. " * 3
         for closing in ("", "  ```\n"):
             with self.subTest(closed=bool(closing)):
@@ -1665,6 +1672,18 @@ class SizeCutTests(unittest.TestCase):
                 [other] = [c for c in chunks if "Real" in c.body]
                 self.assertIn("Fake", other.body)
                 self.assertEqual([c.cut_changed for c in chunks], [c is other for c in chunks])
+
+    def test_a_heading_tag_in_a_section_s_own_heading_holds_no_part_a_size_cut_makes(self) -> None:
+        # A section's heading that holds a heading tag, as text or in a comment, is written again in the path line above
+        # each later part a size cut makes. The path line's own tags are left out of what each part is read for, so no
+        # part is held.
+        words = "Plans list their seats and limits on the settings page for each member of the team. " * 3
+        for heading in ("The <h2> element", "Tags <!-- <h2> -->"):
+            with self.subTest(heading):
+                _, chunks = ingest.chunk_page(f"# Guide\n\n## {heading}\n\n{words}\n\n{words}\n\n{words}\n", "", 500)
+                self.assertGreater(len(chunks), 1)
+                self.assertIn(f"Section path: Guide > {heading}", chunks[-1].body)
+                self.assertEqual({c.cut_changed for c in chunks}, {False})
 
     def test_a_path_line_that_opens_an_element_is_read_above_the_part_it_heads(self) -> None:
         # A heading that opens an element whose content a browser reads as text, closed further on its page, opens it in
