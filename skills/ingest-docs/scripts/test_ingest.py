@@ -2603,6 +2603,101 @@ class WriteLoopTests(unittest.TestCase):
                 self.assertEqual((self.calls("--no-wait"), counts["completed"], counts[expected]), (0, 0, 1), report)
                 self.tearDown()
 
+    def two_part_beta(self) -> tuple[list[dict], dict, dict]:
+        """The beta page prepared in two chunks: (the manifest, its first chunk, its second)."""
+        sections = {f"Part {n}": f"Part {n} allows {n} seats. " * 12 for n in range(1, 3)}
+        (self.docs / "beta.md").write_text(page("Beta", sections))
+        run_main(["prepare", "--run", self.run_dir, "--max-chars", "500"])
+        rows = ingest.read_jsonl(Path(self.run_dir, "manifest.jsonl"))
+        first, second = [row for row in rows if "beta" in row["url"]][:2]
+        return rows, first, second
+
+    def test_a_write_of_a_text_the_manifest_no_longer_gives_holds_every_chunk_of_its_page(self) -> None:
+        # A release or a refresh that cuts a page otherwise can keep a chunk's id for other text and move lines its
+        # earlier write held into a sibling. A write of the page's text that the manifest no longer gives and that may
+        # still land, under a kept id or a replaced one, an older one still queued behind a later one stored under its
+        # id included, the chunk's own under the id it kept among them, whatever spelling of the page's source its row
+        # has, is followed first by its id and holds every chunk of the page, targeted, in a pilot, forced or in bulk:
+        # none is sent beside it.
+        queued = "22222222-2222-4222-8222-000000000000"
+        cases = {
+            "targeted": (("--chunks", "@sibling"), "kept", False, False),
+            "in a pilot": (("--chunks", "@sibling", "--sync"), "kept", False, False),
+            "forced": (("--chunks", "@sibling", "--force"), "kept", False, False),
+            "in bulk": (("--all",), "kept", False, False),
+            "behind a later write stored under its id": (("--chunks", "@sibling"), "earlier0", True, False),
+            "with its source spelled otherwise": (("--chunks", "@sibling"), "earlier0", False, True),
+            "the chunk's own, behind a later write stored under its id": (("--chunks", "@kept"), "kept", True, False),
+            "the chunk's own, in bulk": (("--all",), "kept", True, False),
+        }
+        for label, (selection, chunk, stored_since, respelled) in cases.items():
+            with self.subTest(label):
+                self.setUp()
+                rows, kept, sibling = self.two_part_beta()
+                url = kept["url"]
+                if respelled:
+                    url = os.path.join(os.path.dirname(url), ".", os.path.basename(url))
+                earlier = {"at": "then", "instance": INSTANCE, "chunk": kept["id"] if chunk == "kept" else chunk,
+                           "hash": "1" * 64, "url": url}
+                later = {**earlier, "hash": "2" * 64}
+                since = [{**later, "status": "sending"},
+                         {**later, "status": "completed", "write_id": "33333333-3333-4333-8333-000000000000"}]
+                ingest.append_log(Path(self.run_dir, "state.jsonl"), [
+                    {**earlier, "status": "queued", "write_id": queued}, *(since if stored_since else []),
+                ])
+                others = len([row for row in rows if "beta" not in row["url"]])
+                self.mode("pending")
+                named = {"@sibling": sibling["id"], "@kept": kept["id"]}
+                _, report = self.write(*(named.get(a, a) for a in selection), "--status-timeout", "1")
+                self.assertIn(queued, self.polled(), report)
+                self.assertEqual(self.calls("--no-wait"), others if "--all" in selection else 0, report)
+                self.tearDown()
+
+    def test_a_followed_write_under_its_page_s_hold_reports_the_earlier_writes_still_holding_it(self) -> None:
+        # A chunk's own write in flight is followed before its page's hold decides the chunk. Once that write has
+        # ended, stored, refused, too old to look up or failed, the page's earlier write that may have landed still
+        # holds the chunk, as `status` says: the report lists it by its id, as a check needs it, and the write exits 1.
+        for mode in ("ok", "refused", "status_not_found", "fail_status"):
+            with self.subTest(mode):
+                self.setUp()
+                _, kept, _ = self.two_part_beta()
+                ingest.append_log(Path(self.run_dir, "state.jsonl"), [
+                    {"at": "then", "instance": INSTANCE, "chunk": kept["id"], "hash": kept["hash"],
+                     "url": kept["url"], "status": "queued", "write_id": "22222222-2222-4222-8222-000000000000"},
+                    {"at": "then", "instance": INSTANCE, "chunk": "earlier0", "hash": "1" * 64, "url": kept["url"],
+                     "status": "sending"},
+                ])
+                self.mode(mode)
+                code, report = self.write("--chunks", kept["id"], "--status-timeout", "1")
+                self.assertEqual((code, [e.get("earlier_writes") for e in report["unknown"]]), (1, [["earlier0"]]),
+                                 report)
+                # The earlier write holds both chunks of the page.
+                _, status = run_main(["status", "--run", self.run_dir])
+                self.assertEqual(status["instances"][INSTANCE]["unknown"], 2, status)
+                self.tearDown()
+
+    def test_a_followed_write_that_failed_under_its_page_s_hold_reports_the_page_s_write_beside_its_copy(self) -> None:
+        # A chunk's own write in flight is followed under its page's hold, here of a chunk whose fresh copy is held for
+        # a repeated path. Once it has failed, the page's earlier write that may have landed still holds the chunk: the
+        # report lists that write by its id, as a check needs it, beside the copy held, and nothing is sent.
+        self.schema(Limit=["source_url", "section", "name"])
+        repeated = "# Beta\n\n## Limits\n\nThe limit is 5.\n\n## Limits\n\nThe limit is 9.\n"
+        (self.docs / "beta.md").write_text(repeated)
+        run_main(["prepare", "--run", self.run_dir])
+        [held] = [row for row in ingest.read_jsonl(Path(self.run_dir, "manifest.jsonl")) if row["repeated"]]
+        ingest.append_log(Path(self.run_dir, "state.jsonl"), [
+            {"at": "then", "instance": INSTANCE, "chunk": held["id"], "hash": held["hash"], "url": held["url"],
+             "status": "queued", "write_id": "22222222-2222-4222-8222-000000000000"},
+            {"at": "then", "instance": INSTANCE, "chunk": "earlier0", "hash": "1" * 64, "url": held["url"],
+             "status": "sending"},
+        ])
+        self.mode("fail_status")
+        code, report = self.write("--chunks", held["id"], "--status-timeout", "1")
+        earlier_writes = [e.get("earlier_writes") for e in report["unknown"]]
+        held_copies = report["instances"][INSTANCE]["held_repeated_path"]
+        self.assertEqual((code, earlier_writes, held_copies), (1, [["earlier0"]], 1), report)
+        self.assertEqual(self.calls("--no-wait"), 0, report)
+
     def polled(self) -> set[str]:
         """The write ids the fake was asked the status of."""
         lines = (self.state / "calls.jsonl").read_text().splitlines() if (self.state / "calls.jsonl").exists() else []
