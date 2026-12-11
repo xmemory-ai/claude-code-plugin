@@ -1955,6 +1955,37 @@ class HtmlTests(unittest.TestCase):
         self.assertIn("## Limits\n", markdown)
         self.assertEqual((repeated, [chunk.repeated for chunk in chunks]), ([], [False] * len(chunks)))
 
+    def test_tag_text_a_page_shows_in_pieces_stays_text(self) -> None:
+        # A page can show a tag's text in pieces: an escaped `<` with the name in an inline element of its own
+        # (`&lt;<span>h2</span>&gt;`), or a literal backslash before an escaped `<`. Each piece is text, so the Markdown
+        # the page becomes opens no element there however its pieces join, and its section is written.
+        shapes = {
+            "the name in a span": "Write &lt;<span>h2</span>&gt;Other&lt;<span>/h2</span>&gt; to open one.",
+            "the name in bold": "Write &lt;<b>h2</b>&gt;Other&lt;/h2&gt; to open one.",
+            "a comment opened in pieces": "Write &lt;<span>!--</span> to hide text. The limit is 5.",
+            "a backslash before the angle": "Write \\&lt;h2&gt;Other\\&lt;/h2&gt; to open one.",
+            "two backslashes before the angle": "Write \\\\&lt;h2&gt;Other to open one.",
+            "a backslash before an element holding the angle": "Write \\<span>&lt;h2&gt;</span>Other to open one.",
+        }
+        for name, text in shapes.items():
+            with self.subTest(name):
+                document = (
+                    "<html><body><main><h1>API</h1><h2>Limits</h2>"
+                    f"<p>{text}</p>"
+                    "<p>" + "The limit is five requests a second for each key the account holds. " * 4 + "</p>"
+                    "</main></body></html>"
+                )
+                markdown, _ = ingest.html_to_markdown(document)
+                tokens = ingest.markdown_parser().parse(markdown)
+                html = [t.type for t in tokens if t.type == "html_block"] + [
+                    c.type for t in tokens for c in (t.children or []) if c.type == "html_inline"
+                ]
+                repeated: list[str] = []
+                _, chunks = ingest.chunk_page(markdown, "", 6000, repeated=repeated)
+                self.assertEqual(html, [], markdown)
+                self.assertEqual(repeated, [], markdown)
+                self.assertEqual([chunk.repeated for chunk in chunks], [False] * len(chunks), markdown)
+
     def test_heading_syntax_an_html_page_writes_as_text_stays_text(self) -> None:
         # Text a page writes that reads like a heading in Markdown (`## Other`, or a line of `=` or `-` under a line
         # break) is text in the page: it stays text in the Markdown, so it opens no section the page does not hold, an
@@ -2174,6 +2205,22 @@ class WriteLoopTests(unittest.TestCase):
         self.assertEqual(report["instances"][INSTANCE]["already_written"], 3)
         self.assertEqual(report["instances"][INSTANCE]["completed"], 0)
         self.assertEqual(self.calls("--no-wait"), 3)
+
+    def test_a_local_html_page_showing_tag_text_in_pieces_is_written(self) -> None:
+        # The page shows `<h2>Other</h2>` as text, its `<` escaped and the name in an inline element: its chunk is
+        # sent with the others, never held as a section whose headings the path line cannot name.
+        (self.docs / "delta.html").write_text(
+            "<html><body><main><h1>Delta</h1><h2>Usage</h2>"
+            "<p>Write &lt;<span>h2</span>&gt;Other&lt;/h2&gt; to open a section.</p>"
+            "<p>" + "How delta works for each key the account holds. " * 6 + "</p></main></body></html>"
+        )
+        run_main(["discover", str(self.docs), "--run", self.run_dir])
+        _, prepared = run_main(["prepare", "--run", self.run_dir])
+        self.assertEqual((prepared["chunks"], prepared["pages_repeating_a_heading_path"]), (4, 0))
+        code, report = self.write("--all")
+        self.assertEqual((code, report["instances"][INSTANCE]["completed"]), (0, 4))
+        self.assertEqual(report["instances"][INSTANCE]["held_repeated_path"], 0)
+        self.assertEqual(self.calls("--no-wait"), 4)
 
     def test_changing_one_section_rewrites_exactly_that_chunk(self) -> None:
         self.write("--all")
