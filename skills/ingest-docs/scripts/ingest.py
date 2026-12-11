@@ -1886,6 +1886,7 @@ ParsedValues = tuple[
     list[str],
     list[tuple[str, str, bool]],
     list[tuple[int, str]],
+    set[tuple[tuple[int, str], ...]],
 ]
 
 
@@ -1908,6 +1909,43 @@ def block_owners(tokens: list[Any], texts: list[str], first: int = 0) -> dict[in
     return owner
 
 
+def header_rows(tokens: list[Any]) -> dict[int, int]:
+    """The `id` of each inline token in a table's header row among ``tokens``, to that row's number among them."""
+    rows: dict[int, int] = {}
+    in_head = False
+    row = 0
+    for token in tokens:
+        if token.type in ("thead_open", "thead_close"):
+            in_head = token.type == "thead_open"
+        elif in_head and token.type == "tr_open":
+            row += 1
+        elif in_head and token.type == "inline":
+            rows[id(token)] = row
+    return rows
+
+
+def heading_tag_values(
+    tokens: list[Any], owner: dict[int, int], blocks: list[Block]
+) -> tuple[list[list[tuple[int, str]]], list[set[tuple[tuple[int, str], ...]]]]:
+    """Each heading element's start tag the raw HTML in ``tokens`` holds (`heading_tag_reads`), as the `Block.page_at`
+    of the block of ``blocks`` that holds it (``owner``, from `block_owners`; a tag of none is left out) and the tag a
+    browser reads there, by that block: in order, but for those of a table's header rows, each row's in order and the
+    rows as a set, as `token_values` reads a header, since each part of a table a cut makes repeats its header."""
+    rows = header_rows(tokens)
+    tags: list[list[tuple[int, str]]] = [[] for _ in blocks]
+    heads: list[dict[int, list[tuple[int, str]]]] = [{} for _ in blocks]
+    for token_id, tag in heading_tag_reads(tokens):
+        n = owner[token_id]
+        if n < 0:
+            continue
+        pair = (blocks[n].page_at, tag)
+        if token_id in rows:
+            heads[n].setdefault(rows[token_id], []).append(pair)
+        else:
+            tags[n].append(pair)
+    return tags, [{tuple(pairs) for pairs in head.values()} for head in heads]
+
+
 def parsed_values(blocks: list[Block], marker: str = "") -> ParsedValues:
     """What the parser reads in ``blocks``, sent together (`join_blocks`), that a cut must leave as it is: its tables'
     body rows in order, their header rows, the inline code outside them, its code blocks, an HTML `<pre>` block among
@@ -1918,20 +1956,18 @@ def parsed_values(blocks: list[Block], marker: str = "") -> ParsedValues:
     whether a browser reads a heading there after ``marker``, the section path line sent above the text, which may open
     or close an element whose content is text: so a heading tag an element or a comment holds as its text stays text,
     and no other tag is read as a heading in its place. The marker's own tags are left out. A header row's inline code
-    is its header's: each part of a table cut by size repeats the header."""
+    is its header's, and its heading tags are read by row, the rows as a set, as its cells are: each part of a table a
+    cut makes repeats the header."""
     texts = [join_blocks([block]) for block in blocks]
     text = "\n\n".join(texts)
     tokens = markdown_parser().parse(text)
     html_tokens = markdown_parser().parse(f"{marker}\n\n{text}") if marker else tokens
     # The marker's lines and the blank line below them come first in what is read: what they hold is no block's.
     owner = block_owners(html_tokens, texts, len(marker.split("\n")) + 1 if marker else 0)
-    html = [
-        (blocks[owner[token_id]].page_at, tag)
-        for token_id, tag in heading_tag_reads(html_tokens)
-        if owner[token_id] >= 0
-    ]
+    tags, heads = heading_tag_values(html_tokens, owner, blocks)
     body, head, spans, code, headings = token_values(tokens)
-    return body, head, spans, code, headings, html
+    html = [pair for pairs in tags for pair in pairs]
+    return body, head, spans, code, headings, html, {row for rows in heads for row in rows}
 
 
 def token_values(tokens: list[Any]) -> MarkdownValues:
@@ -1976,7 +2012,7 @@ def reads_otherwise(
     heading elements included, than ``whole``, what it reads in the blocks they were cut from (`parsed_values`).
     With ``code_cut``, code cut between its lines into consecutive blocks (`expand_oversize`) reads as the code it
     was cut from, by its text in order."""
-    body, head, spans, code, headings, html = whole
+    body, head, spans, code, headings, html, html_head = whole
     read = [parsed_values(part, marker) for part, marker in zip(parts, markers)]
     codes = [c for _, _, _, cs, *_ in read for c in cs]
     return (
@@ -1984,8 +2020,9 @@ def reads_otherwise(
         or set().union(*(h for _, h, *_ in read)) != head
         or [s for _, _, ss, *_ in read for s in ss] != spans
         or ("".join(codes) != "".join(code) if code_cut else codes != code)
-        or [h for *_, hs, _ in read for h in hs] != headings
-        or [t for *_, ts in read for t in ts] != html
+        or [h for _, _, _, _, hs, *_ in read for h in hs] != headings
+        or [t for *_, ts, _ in read for t in ts] != html
+        or {row for *_, rows in read for row in rows} != html_head
     )
 
 
@@ -1999,10 +2036,7 @@ def chunks_read_otherwise(page: list[Block], sent: list[tuple[list[Block], str]]
     back together, against the blocks they hold between them."""
     texts = [join_blocks([block]) for block in page]
     tokens = markdown_parser().parse("\n\n".join(texts))
-    owner = block_owners(tokens, texts)
-    html: list[list[tuple[int, str]]] = [[] for _ in page]
-    for token_id, tag in heading_tag_reads(tokens):
-        html[owner[token_id]].append((page[owner[token_id]].page_at, tag))
+    tags, heads = heading_tag_values(tokens, block_owners(tokens, texts), page)
     runs: list[list[int]] = []
     for k, (blocks, _) in enumerate(sent):
         if runs and blocks[0].page_at == sent[k - 1][0][-1].page_at:
@@ -2015,7 +2049,8 @@ def chunks_read_otherwise(page: list[Block], sent: list[tuple[list[Block], str]]
         # Read whole, the page can give a block's Markdown what follows it: a fence a list item leaves open at a
         # chunk's end takes in the blank line after it there, and only there.
         body, head, spans, code, headings = token_values(markdown_parser().parse("\n\n".join(texts[n] for n in held)))
-        whole = (body, head, spans, code, headings, [pair for n in held for pair in html[n]])
+        html = [pair for n in held for pair in tags[n]]
+        whole = (body, head, spans, code, headings, html, {row for n in held for row in heads[n]})
         changed = reads_otherwise(
             whole, [sent[k][0] for k in run], markers=[sent[k][1] for k in run], code_cut=len(run) > 1
         )
