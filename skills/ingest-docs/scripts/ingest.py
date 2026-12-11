@@ -481,12 +481,16 @@ def tidy_prose(markdown: str) -> str:
     return "\n".join(out).strip()
 
 
-# A `<` that opens a tag, an end tag, a comment or a declaration in HTML.
-TAG_OPENING = re.compile(r"<(?=[A-Za-z/!?])")
+# A `<` that opens a tag, an end tag, a comment or a declaration in HTML, or ends a piece of text, where the piece an
+# inline element holds next may go on with the name (`&lt;<span>h2</span>&gt;`).
+TAG_OPENING = re.compile(r"<(?=[A-Za-z/!?]|$)")
+# A run of backslashes before such a `<`, or ending a piece of text, where the next piece may start with one: each is
+# doubled, so the run stays text and never escapes the backslash that keeps the `<` text.
+BACKSLASHES_BEFORE_TAG = re.compile(r"\\+(?=<|$)")
 
 # The version of the Markdown a fetched page converts to (`html_to_markdown`, `tidy_prose`), in the name of each page a
 # run keeps (`load_page_body`). Raise it with any change to what a page converts to.
-CONVERSION_VERSION = 2
+CONVERSION_VERSION = 3
 
 
 def html_to_markdown(document: str) -> tuple[str, str]:
@@ -534,9 +538,13 @@ def html_to_markdown(document: str) -> tuple[str, str]:
             # Text the page escapes (`&lt;h2&gt;`) stays text: a `<` that would open a tag or a comment is escaped, so
             # the Markdown opens no element the page does not hold, and text that would read as a heading (`## Other`,
             # or a line of `=` or `-` under a line break) is escaped, so it opens no section the page does not hold.
-            # Invisible characters are dropped first, as `tidy_prose` drops them from the Markdown, so none hides such
-            # text from the check. Code keeps its text as written.
-            escaped = TAG_OPENING.sub(r"\\<", super().escape(INVISIBLE.sub("", text), *args, **kwargs))
+            # Each piece of text is escaped alone, so a `<` or a heading mark ending one is escaped too, as the piece
+            # after it may complete the tag or the heading, and backslashes before a `<` are kept as text. Invisible
+            # characters are dropped first, as `tidy_prose` drops them from the Markdown, so none hides such text from
+            # the check. Code keeps its text as written.
+            escaped = super().escape(INVISIBLE.sub("", text), *args, **kwargs)
+            escaped = BACKSLASHES_BEFORE_TAG.sub(lambda run: run.group(0) * 2, escaped)
+            escaped = TAG_OPENING.sub(r"\\<", escaped)
             return HEADING_LOOKALIKE.sub(r"\1\\\2", escaped)
 
         def convert_cellheading(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
