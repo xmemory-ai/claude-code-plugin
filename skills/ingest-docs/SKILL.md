@@ -266,11 +266,12 @@ Write one XMD file per instance, `<run>/<instance-slug>.xmd.yml`:
   the version in which a command gained an option — goes in a field the relation declares of its
   own (`fields` on the relation, shaped like an object's fields). Text writes set it from what the
   chunk states about that link; text tells two links between the same two things apart only by a
-  relation key that names such a field. A number goes in such a field where the docs write it in
-  digits (`3000000`, `3,000,000`); one they state with a percent, per mille or per ten thousand
-  sign, a scale word (`3 million`), digits in spaced groups (`1 500`), in words, or as a value to
-  compute from other numbers goes on an object of its own connected to both things, with a field
-  description that says how the docs write it.
+  relation key that names such a field. A number goes in such a field where every page that gives
+  it writes it in a sentence, in plain digits (`3000000`, `3,000,000`). Where a page gives it in a
+  table, in code or bold, with a unit or bracket on the digits, in another grouping (`1 500`,
+  `30,00,000`), with a percent, per mille or per ten thousand sign, with a scale word
+  (`3 million`), in words, or as a value to compute from other numbers, it goes on an object of its
+  own connected to both things, with a field description that says how the docs write it.
 - **Descriptions are extraction rules**, not labels: what qualifies and what does not, units and
   formats, how to tell similar fields apart, enum decision rules. Say in descriptions that each
   input starts with a `Page:` / `Section:` breadcrumb and a `Source:` URL, and that a value's
@@ -399,9 +400,9 @@ is extended, never replaced. Follow these items in place of step 4; step 5's gui
 guide, `sample`, the five chunks, keys — applies to what you add.
 
 1. Read the schema: `xmemcli --json schema get <id>`. Show it as a table (objects, fields, keys,
-   relations), then map every question to the object and field that would hold its answer, and
-   list the questions with no place in it. When most questions have no place, say so and offer
-   new instances for the docs (steps 4–6) instead of reshaping theirs.
+   relations), then map every question to the field that would hold its answer, an object's or one
+   a relation declares, and list the questions with no place in it. When most questions have no
+   place, say so and offer new instances for the docs (steps 4–6) instead of reshaping theirs.
 2. For questions with no place, write additions — new fields, objects or relations, with
    descriptions that mention the `Page:` / `Section:` breadcrumb. Start from
    `xmemcli schema get <id> -o <file>`, edit that file, `xmemcli xmd validate` it, then
@@ -458,7 +459,8 @@ warnings, the xmemory tokens the write used, and a Console link; `pilot/*.json` 
 record, one file per write (the chunk id and the write id are in its name), so earlier rounds
 stay. A chunk lists up to 15 records; `more_objects` counts the rest, so when a record you
 expected is not listed, look in that chunk's `pilot/*.json` file. Show each chunk's section and
-first dozen lines (read those pilot chunk files only) next to what came out of it, then the
+first dozen lines (read those pilot chunk files only) next to what came out of it, with the values
+each write set or changed on links, old and new, read from its `pilot/*.json` file, then the
 `token_estimate` projection for the whole corpus, in xmemory tokens — the usage unit, not model
 tokens. It is projected from this command's writes that report tokens (`based_on_chunks` counts
 them), so take it from the full pilot; a run of one or two chunks projects roughly at best.
@@ -693,7 +695,7 @@ the type that should hold it.
   names how people refer to the value.
 - **Not stored** — either the schema has no place for it (a new field or object) or a
   description needs to say more precisely what to pick up.
-- **Stored wrong** — a keyed record holds a wrong value, or a record should not be there at all.
+- **Stored wrong** — a keyed record or a link holds a wrong value, or one should not be there.
   A rewrite does not remove records or clear fields, and extracts by the same descriptions as
   before. Correct it with a structured write, which changes exactly the record named and
   extracts nothing. To set a field, write a file holding
@@ -704,7 +706,13 @@ the type that should hold it.
   key as `'<Type>:<field>=<value>,<field>=<value>'`; a value with a comma in it needs a `delete`
   entry, `{"key": {...}}`, in a mutations file instead); a record of a type without a key is
   named by the values it holds, a `delete` entry `{"match": {"<field>": "<value>"}}` in a
-  mutations file. Always pass `--instance-id`.
+  mutations file. To set a field a relation declares on one link, write
+  `[{"relation_mutation": {"relation_type": "<Relation>", "update": {"endpoints":
+  [{"object_name": "<role>", "key": {"<key field>": "<value>"}}], "values": {"<field>":
+  "<correct value>"}}}}]`, with an endpoint for every role, and beside `endpoints`, where a
+  relation key names one of the relation's own fields, `"key": {"<own key field>": "<value>"}`
+  holding the link's value of each; to remove the link, a `delete` entry with the same `endpoints`
+  and `key`. Always pass `--instance-id`.
   Show the exact change and get the user's approval first, and fix the description that led to
   it, so a later rewrite does not bring it back.
 
