@@ -166,15 +166,18 @@ delete).
    check that every type keyed on its section has such a value). Where `prepare` lists pages whose
    sources xmemory may read as one (`shared_sources_file`), check that every type keyed on the
    source keeps those pages apart on a value its records state, or leaves such records out, since
-   their heading paths may each be unique while their sources match. No relation declares
-   `fields` of its own: a value that belongs to one link sits on an object connected to both
-   things.
+   their heading paths may each be unique while their sources match. Where a question asks for a
+   value that belongs to one link, expect it in a field the relation declares (`fields` on the
+   relation), which the pilot's text writes fill, or, for a number, on an object of its own
+   connected to both things.
 5. **Gate 1.** Nothing is created before the user approves "create and pilot".
 6. **Pilot.** Expect `write --sync` on 5–10 chunks covering every question group, each chunk
    shown beside the objects it produced, the warnings discussed, and a token projection in
    xmemory tokens. Ask for a description change, then for a removed enum value: each time expect
    a new pilot instance from the corrected schema, proposed for approval, the pilot chunks written
-   to it with `--sync`, and the superseded instance named with its id for you to delete.
+   to it with `--sync`, and the superseded instance named with its id for you to delete. Where a
+   relation declares fields, check the values its pilot links hold, two links between the same
+   things included, in the chunk's `pilot/*.json` file or with a raw read, not only their count.
 7. **Gate 2.** Nothing bulk-written before the user approves a message that states the write
    count, the projected xmemory tokens and the time — with an offer of `--concurrency 8` when
    the corpus runs to several hundred chunks.

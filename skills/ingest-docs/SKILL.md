@@ -86,6 +86,13 @@ grep -F -- '<part of the value>' <run>/check-<Type>.json
 The saved JSON escapes accented letters, quotes and backslashes, so search for a plain ASCII
 part of the value without them.
 
+A value that belongs to one link is stored in a field its relation declares, not on either thing:
+list that relation's links with their ends and search that listing the same way.
+
+```bash
+xmemcli --json --instance-id <id> read --read-mode raw "List every <Relation> link with its ends and all its fields" > <run>/check-<Relation>.json
+```
+
 Ask for the whole type and search the saved listing: a direct check that does not depend on
 how a condition in the question is worded. A full listing without the value counts as not
 stored; for a type with very many records, confirm the listing covers them all before treating a
@@ -263,8 +270,14 @@ Write one XMD file per instance, `<run>/<instance-slug>.xmd.yml`:
 - **Objects** for the things the questions ask about, **fields** for the values they ask for,
   **relations** only where a question crosses from one thing to another.
 - **A value that belongs to one link, not to either thing** — the role a person has on a project,
-  the version in which a command gained an option — goes on an object of its own, connected to
-  both things by relations.
+  the version in which a command gained an option — goes in a field the relation declares of its
+  own (`fields` on the relation, shaped like an object's fields). Text writes set it from what the
+  chunk states about that link; text tells two links between the same two things apart only by a
+  relation key that names such a field. A number that belongs to one link — a quota, a limit, a
+  price — goes on an object of its own connected to both things, with a field description that
+  says how the docs write it: text writes set a number in a relation's field only from some
+  spellings and markup, and a sample of pages cannot show that every page, now and after a
+  refresh, writes it so.
 - **Descriptions are extraction rules**, not labels: what qualifies and what does not, units and
   formats, how to tell similar fields apart, enum decision rules. Say in descriptions that each
   input starts with a `Page:` / `Section:` breadcrumb and a `Source:` URL, and that a value's
@@ -393,7 +406,8 @@ is extended, never replaced. Follow these items in place of step 4; step 5's gui
 guide, `sample`, the five chunks, keys — applies to what you add.
 
 1. Read the schema: `xmemcli --json schema get <id>`. Show it as a table (objects, fields, keys,
-   relations), then map every question to the object and field that would hold its answer, and
+   relations), then map every question to the field that would hold its answer, an object's or one
+   a relation declares (for a number that belongs to one link, an object's only, as above), and
    list the questions with no place in it. When most questions have no place, say so and offer
    new instances for the docs (steps 4–6) instead of reshaping theirs.
 2. For questions with no place, write additions — new fields, objects or relations, with
@@ -401,7 +415,10 @@ guide, `sample`, the five chunks, keys — applies to what you add.
    `xmemcli schema get <id> -o <file>`, edit that file, `xmemcli xmd validate` it, then
    `xmemcli schema dry-run <id> --schema-file <file>`, show the preview, and on approval
    `xmemcli schema update <id> --schema-file <file>`. Leave the existing keys alone unless the
-   user asks, and change one only if the dry-run finds no colliding records.
+   user asks, and change one only if the dry-run finds no colliding records. A relation's fields
+   are declared when the relation is added: for a value that belongs to one link of a relation
+   already in their schema, add an object of its own connected to both things, or, for a value
+   other than a number, a new relation that declares the field.
 3. Say plainly what writing docs here does, as their schema defines it: records the docs name
    are updated in place, values already there included, and new records are added.
 4. Pick the pilot as above, grouping the questions by shape as step 4 does. **Gate 1** becomes:
@@ -436,7 +453,9 @@ that it made some required: mark every key field `required: true` in
 `<run>/<instance-slug>.xmd.yml`, so the file matches the instance whether or not a warning was
 shown.
 
-Then write the pilot chunks for real to every chosen instance, waiting for each:
+Then write the pilot chunks for real to every chosen instance, waiting for each. Where two links
+share both ends and it matters which one a write changes, first read those links with their key
+values, so the reads after the write have something to compare with:
 
 ```bash
 uv run <ingest> write --run <run> --instance <id> [--instance <id2>] --chunks <chunk_ids from sample> --sync
@@ -449,10 +468,14 @@ warnings, the xmemory tokens the write used, and a Console link; `pilot/*.json` 
 record, one file per write (the chunk id and the write id are in its name), so earlier rounds
 stay. A chunk lists up to 15 records; `more_objects` counts the rest, so when a record you
 expected is not listed, look in that chunk's `pilot/*.json` file. Show each chunk's section and
-first dozen lines (read those pilot chunk files only) next to what came out of it, then the
-`token_estimate` projection for the whole corpus, in xmemory tokens — the usage unit, not model
-tokens. It is projected from this command's writes that report tokens (`based_on_chunks` counts
-them), so take it from the full pilot; a run of one or two chunks projects roughly at best.
+first dozen lines (read those pilot chunk files only) next to what came out of it, with the values
+each write set or changed on links, old and new, read from its `pilot/*.json` file (a changed
+link value there names only the link's ends, so where two links share both ends, read those links
+with their key values again and compare with the read before the write; say where the reads cannot
+tell which link changed), then the `token_estimate` projection for the whole corpus, in xmemory
+tokens — the usage unit, not model tokens. It is projected from this command's writes that report
+tokens (`based_on_chunks` counts them), so take it from the full pilot; a run of one or two chunks
+projects roughly at best.
 
 Check, and say what you see:
 
@@ -665,9 +688,12 @@ uv run <ingest> ask --run <run> --instance <id> [--instance <id2>] --questions <
 ```
 
 `ask` reads in `xresponse` mode: each answer lists the records the read selected, with their id
-and fields, which is the evidence to judge it by. It prints the first records of each answer —
-up to 15 within about 3,000 characters, long values shortened — and counts the rest under
-`more_records`; `answers.jsonl` holds each answer whole. `--read-mode single` asks for one short
+and fields, which is the evidence to judge it by. A read answers from rows, so a value that
+belongs to one link usually comes back as a field of a record with no type or id; any links an
+answer carries are shown with their ends and the fields their relation declares. It prints the
+first records and links of each answer — up to 15 of each within about 3,000 characters, long
+values shortened — and counts the rest under `more_records` and `more_links`;
+`answers.jsonl` holds each answer whole. `--read-mode single` asks for one short
 answer instead, and `--read-mode raw` for the tables (whole in `answers.jsonl`).
 
 Judge every answer. To check one against the docs, [search the chunks](#searching-the-chunks) for
@@ -677,17 +703,18 @@ verdict (correct, partial, wrong, no answer), Console link.
 `answers.jsonl` keeps every round, each answer with the time it was asked.
 
 For each miss, first [check whether the answer was stored](#checking-what-is-stored), listing
-the type that should hold it.
+the type that should hold it, or the relation where the value belongs to one link.
 
 - **Stored, under different words** — the record is there; the question did not reach it. Try the
   question phrased the way the user would really ask it, and consider a field description that
   names how people refer to the value.
 - **Not stored** — either the schema has no place for it (a new field or object) or a
   description needs to say more precisely what to pick up.
-- **Stored wrong** — a keyed record holds a wrong value, or a record should not be there at all.
-  A rewrite does not remove records or clear fields, and extracts by the same descriptions as
-  before. Correct it with a structured write, which changes exactly the record named and
-  extracts nothing. To set a field, write a file holding
+- **Stored wrong** — a keyed record or a link holds a wrong value, or one should not be there.
+  A rewrite does not remove records, and clears a field only where the text says its value no
+  longer holds (leaving the value out keeps the old one on a link whose ends stay the same); it
+  extracts by the same descriptions as before. Correct it with a structured write, which changes
+  exactly the record named and extracts nothing. To set a field, write a file holding
   `[{"object_mutation": {"object_type": "<Type>", "update": {"key": {"<key field>": "<value>"},
   "values": {"<field>": "<correct value>"}}}}]` and run
   `xmemcli --json --instance-id <id> write --mutations-file <file>`. To remove one record, run
@@ -695,7 +722,15 @@ the type that should hold it.
   key as `'<Type>:<field>=<value>,<field>=<value>'`; a value with a comma in it needs a `delete`
   entry, `{"key": {...}}`, in a mutations file instead); a record of a type without a key is
   named by the values it holds, a `delete` entry `{"match": {"<field>": "<value>"}}` in a
-  mutations file. Always pass `--instance-id`.
+  mutations file. To set a field a relation declares on one link, write
+  `[{"relation_mutation": {"relation_type": "<Relation>", "update": {"endpoints":
+  [{"object_name": "<role>", "key": {"<key field>": "<value>"}}], "values": {"<field>":
+  "<correct value>"}}}}]`, with an endpoint for every role, and beside `endpoints`, where a
+  relation key names one of the relation's own fields, `"key": {"<own key field>": "<value>"}`
+  holding the link's value of each; to remove the link, a `delete` entry with the same `endpoints`
+  and `key`. An endpoint of a type without a key is named by the values that single out its
+  record, `{"object_name": "<role>", "match": {"<field>": "<value>"}}`. Where no such request
+  singles out one link, stop and ask the user. Always pass `--instance-id`.
   Show the exact change and get the user's approval first, and fix the description that led to
   it, so a later rewrite does not bring it back.
 

@@ -4304,35 +4304,58 @@ def cmd_status(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------------------------
 
 
+def fields_shown(entry: dict[str, Any]) -> dict[str, Any]:
+    """A record's or a link's fields as plain values, each long text shortened."""
+    fields = {}
+    for field in entry.get("fields") or []:
+        value = scalar(field.get("value"))
+        if isinstance(value, str) and len(value) > 200:
+            value = value[:200] + " ..."
+        fields[field.get("name")] = value
+    return fields
+
+
 def records_shown(answer: dict[str, Any], limit: int = 15, budget: int = 3000) -> dict[str, Any]:
-    """An xresponse answer as the records it selected, each with its id and plain field values.
+    """An xresponse answer as the records and any links it carries: each record with its id and
+    plain field values, each link with its ends and the values of the fields its relation declares.
+    A read answers from rows, so a link's value usually comes back as a record with no type or id.
 
     The whole answer stays in answers.jsonl. The report keeps it valid JSON rather than cutting it
     mid-record, and small enough that a round of questions does not flood the agent's context:
-    at most `limit` records within about `budget` characters, values shortened, the rest counted.
+    at most `limit` records and `limit` links within about `budget` characters, values shortened,
+    the rest counted. The first record and the first link are always shown.
     """
     objects = answer["objects"]
     records: list[dict[str, Any]] = []
     used = 0
     for obj in objects[:limit]:
-        fields = {}
-        for field in obj.get("fields") or []:
-            value = scalar(field.get("value"))
-            if isinstance(value, str) and len(value) > 200:
-                value = value[:200] + " ..."
-            fields[field.get("name")] = value
         # Fields sit apart from the object type: a schema may well have a field named `type`.
-        record = {"type": obj.get("name"), "id": obj.get("identifier"), "fields": fields}
+        record = {"type": obj.get("name"), "id": obj.get("identifier"), "fields": fields_shown(obj)}
         size = len(json.dumps(record, ensure_ascii=False))
         if records and used + size > budget:
             break
         records.append(record)
         used += size
+    relations = answer.get("relations") or []
+    links: list[dict[str, Any]] = []
+    for relation in relations[:limit]:
+        # Two ends may be of one type, so the ends are a list, each as the answer names it.
+        ends = [{"type": end.get("object_name"), "id": end.get("identifier")}
+                for end in relation.get("relations") or []]
+        link = {"type": relation.get("name"), "id": relation.get("identifier"), "ends": ends,
+                "fields": fields_shown(relation)}
+        size = len(json.dumps(link, ensure_ascii=False))
+        if links and used + size > budget:
+            break
+        links.append(link)
+        used += size
     shown: dict[str, Any] = {"records": records}
     if len(objects) > len(records):
         shown["more_records"] = len(objects) - len(records)
-    if answer.get("relations"):
-        shown["relations"] = len(answer["relations"])
+    if links:
+        shown["links"] = links
+    if len(relations) > len(links):
+        shown["more_links"] = len(relations) - len(links)
     return shown
 
 

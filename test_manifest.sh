@@ -101,5 +101,36 @@ for phrase in "where a section introduces several" "where two sections share one
     esac
 done
 
+# A value that belongs to one link is expected in a field its relation declares, and the pilot check reads the values
+# the pilot's links hold, not only their count.
+for phrase in "expect it in a field the relation declares" "check the values its pilot links hold"; do
+    case "$verifying" in
+        *"$phrase"*) ok "VERIFYING.md asks to $phrase" ;;
+        *) no "VERIFYING.md asks to $phrase" "skills/VERIFYING.md does not ask for it" ;;
+    esac
+done
+
+# A number that belongs to one link is expected on an object of its own, however a page writes it, and the pilot check
+# reads two links that share both ends.
+for phrase in "or, for a number, on an object of its own" "two links between the same things included"; do
+    case "$verifying" in
+        *"$phrase"*) ok "VERIFYING.md says \"$phrase\"" ;;
+        *) no "VERIFYING.md says \"$phrase\"" "skills/VERIFYING.md does not say it" ;;
+    esac
+done
+
+# --- the ingest skill asks for what the verification guide expects -------------------
+# A value that belongs to one link goes in a field its relation declares and a number on an object of its own, a wrong
+# link value is corrected by a relation mutation, and the stored check lists a relation's links.
+
+ingest_skill=$(tr '\n' ' ' < skills/ingest-docs/SKILL.md | tr -s ' ')
+for phrase in "goes in a field the relation declares" "goes on an object of its own connected to both things" \
+    '"relation_mutation"' "List every <Relation> link with its ends"; do
+    case "$ingest_skill" in
+        *"$phrase"*) ok "ingest-docs/SKILL.md says '$phrase'" ;;
+        *) no "ingest-docs/SKILL.md says '$phrase'" "skills/ingest-docs/SKILL.md does not say it" ;;
+    esac
+done
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
