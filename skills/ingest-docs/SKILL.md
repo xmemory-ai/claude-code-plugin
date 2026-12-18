@@ -263,8 +263,10 @@ Write one XMD file per instance, `<run>/<instance-slug>.xmd.yml`:
 - **Objects** for the things the questions ask about, **fields** for the values they ask for,
   **relations** only where a question crosses from one thing to another.
 - **A value that belongs to one link, not to either thing** — the role a person has on a project,
-  the version in which a command gained an option — goes on an object of its own, connected to
-  both things by relations.
+  the version in which a command gained an option — goes in a field the relation declares of its
+  own (`fields` on the relation, shaped like an object's fields). Text writes set it from what the
+  chunk states about that link; text tells two links between the same two things apart only by a
+  relation key that names such a field.
 - **Descriptions are extraction rules**, not labels: what qualifies and what does not, units and
   formats, how to tell similar fields apart, enum decision rules. Say in descriptions that each
   input starts with a `Page:` / `Section:` breadcrumb and a `Source:` URL, and that a value's

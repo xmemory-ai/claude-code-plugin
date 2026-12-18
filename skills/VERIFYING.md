@@ -166,9 +166,9 @@ delete).
    check that every type keyed on its section has such a value). Where `prepare` lists pages whose
    sources xmemory may read as one (`shared_sources_file`), check that every type keyed on the
    source keeps those pages apart on a value its records state, or leaves such records out, since
-   their heading paths may each be unique while their sources match. No relation declares
-   `fields` of its own: a value that belongs to one link sits on an object connected to both
-   things.
+   their heading paths may each be unique while their sources match. Where a question asks for a
+   value that belongs to one link, expect it in a field the relation declares (`fields` on the
+   relation), which the pilot's text writes fill, not on an object of its own.
 5. **Gate 1.** Nothing is created before the user approves "create and pilot".
 6. **Pilot.** Expect `write --sync` on 5–10 chunks covering every question group, each chunk
    shown beside the objects it produced, the warnings discussed, and a token projection in
