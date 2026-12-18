@@ -446,7 +446,9 @@ that it made some required: mark every key field `required: true` in
 `<run>/<instance-slug>.xmd.yml`, so the file matches the instance whether or not a warning was
 shown.
 
-Then write the pilot chunks for real to every chosen instance, waiting for each:
+Then write the pilot chunks for real to every chosen instance, waiting for each. Where two links
+share both ends and it matters which one a write changes, first read those links with their key
+values, so the reads after the write have something to compare with:
 
 ```bash
 uv run <ingest> write --run <run> --instance <id> [--instance <id2>] --chunks <chunk_ids from sample> --sync
@@ -461,11 +463,11 @@ stay. A chunk lists up to 15 records; `more_objects` counts the rest, so when a 
 expected is not listed, look in that chunk's `pilot/*.json` file. Show each chunk's section and
 first dozen lines (read those pilot chunk files only) next to what came out of it, with the values
 each write set or changed on links, old and new, read from its `pilot/*.json` file (a changed
-link value there names only the link's ends, so where two links share both ends and it matters
-which one held the old value, read those links with their key values before and after the pilot
-write), then the `token_estimate` projection for the whole corpus, in xmemory tokens — the usage
-unit, not model tokens. It is projected from this command's writes that report tokens
-(`based_on_chunks` counts them), so take it from the full pilot; a run of one or two chunks
+link value there names only the link's ends, so where two links share both ends, read those links
+with their key values again and compare with the read before the write; say where the reads cannot
+tell which link changed), then the `token_estimate` projection for the whole corpus, in xmemory
+tokens — the usage unit, not model tokens. It is projected from this command's writes that report
+tokens (`based_on_chunks` counts them), so take it from the full pilot; a run of one or two chunks
 projects roughly at best.
 
 Check, and say what you see:
@@ -699,7 +701,8 @@ the type that should hold it.
 - **Not stored** — either the schema has no place for it (a new field or object) or a
   description needs to say more precisely what to pick up.
 - **Stored wrong** — a keyed record or a link holds a wrong value, or one should not be there.
-  A rewrite does not remove records or clear fields, and extracts by the same descriptions as
+  A rewrite does not remove records, and clears a field only where the text says its value no
+  longer holds (leaving the value out keeps the old one); it extracts by the same descriptions as
   before. Correct it with a structured write, which changes exactly the record named and
   extracts nothing. To set a field, write a file holding
   `[{"object_mutation": {"object_type": "<Type>", "update": {"key": {"<key field>": "<value>"},

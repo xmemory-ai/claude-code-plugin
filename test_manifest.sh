@@ -110,5 +110,14 @@ for phrase in "expect it in a field the relation declares" "check the values its
     esac
 done
 
+# A number that belongs to one link is expected on an object of its own, however a page writes it, and the pilot check
+# reads two links that share both ends.
+for phrase in "or, for a number, on an object of its own" "two links between the same things included"; do
+    case "$verifying" in
+        *"$phrase"*) ok "VERIFYING.md says \"$phrase\"" ;;
+        *) no "VERIFYING.md says \"$phrase\"" "skills/VERIFYING.md does not say it" ;;
+    esac
+done
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
