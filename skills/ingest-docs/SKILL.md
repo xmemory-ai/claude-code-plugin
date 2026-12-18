@@ -86,6 +86,13 @@ grep -F -- '<part of the value>' <run>/check-<Type>.json
 The saved JSON escapes accented letters, quotes and backslashes, so search for a plain ASCII
 part of the value without them.
 
+A value that belongs to one link is stored in a field its relation declares, not on either thing:
+list that relation's links with their ends and search that listing the same way.
+
+```bash
+xmemcli --json --instance-id <id> read --read-mode raw "List every <Relation> link with its ends and all its fields" > <run>/check-<Relation>.json
+```
+
 Ask for the whole type and search the saved listing: a direct check that does not depend on
 how a condition in the question is worded. A full listing without the value counts as not
 stored; for a type with very many records, confirm the listing covers them all before treating a
@@ -681,9 +688,11 @@ uv run <ingest> ask --run <run> --instance <id> [--instance <id2>] --questions <
 ```
 
 `ask` reads in `xresponse` mode: each answer lists the records the read selected, with their id
-and fields, which is the evidence to judge it by. It prints the first records of each answer —
-up to 15 within about 3,000 characters, long values shortened — and counts the rest under
-`more_records`; `answers.jsonl` holds each answer whole. `--read-mode single` asks for one short
+and fields, and the links, each with its ends and the fields its relation declares, which is the
+evidence to judge it by: a value that belongs to one link is in the link, not in a record. It
+prints the first records and links of each answer — up to 15 of each within about 3,000
+characters, long values shortened — and counts the rest under `more_records` and `more_links`;
+`answers.jsonl` holds each answer whole. `--read-mode single` asks for one short
 answer instead, and `--read-mode raw` for the tables (whole in `answers.jsonl`).
 
 Judge every answer. To check one against the docs, [search the chunks](#searching-the-chunks) for
@@ -693,7 +702,7 @@ verdict (correct, partial, wrong, no answer), Console link.
 `answers.jsonl` keeps every round, each answer with the time it was asked.
 
 For each miss, first [check whether the answer was stored](#checking-what-is-stored), listing
-the type that should hold it.
+the type that should hold it, or the relation where the value belongs to one link.
 
 - **Stored, under different words** — the record is there; the question did not reach it. Try the
   question phrased the way the user would really ask it, and consider a field description that
