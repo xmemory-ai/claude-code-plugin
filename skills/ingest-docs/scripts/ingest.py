@@ -4316,9 +4316,9 @@ def fields_shown(entry: dict[str, Any]) -> dict[str, Any]:
 
 
 def records_shown(answer: dict[str, Any], limit: int = 15, budget: int = 3000) -> dict[str, Any]:
-    """An xresponse answer as the records and the links it selected: each record with its id and
-    plain field values, each link with its ends and the values of the fields its relation declares,
-    since a value that belongs to one link is stored there and nowhere else.
+    """An xresponse answer as the records and any links it carries: each record with its id and
+    plain field values, each link with its ends and the values of the fields its relation declares.
+    A read answers from rows, so a link's value usually comes back as a record with no type or id.
 
     The whole answer stays in answers.jsonl. The report keeps it valid JSON rather than cutting it
     mid-record, and small enough that a round of questions does not flood the agent's context:
