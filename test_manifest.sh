@@ -119,5 +119,18 @@ for phrase in "or, for a number, on an object of its own" "two links between the
     esac
 done
 
+# --- the ingest skill asks for what the verification guide expects -------------------
+# A value that belongs to one link goes in a field its relation declares and a number on an object of its own, a wrong
+# link value is corrected by a relation mutation, and the stored check lists a relation's links.
+
+ingest_skill=$(tr '\n' ' ' < skills/ingest-docs/SKILL.md | tr -s ' ')
+for phrase in "goes in a field the relation declares" "goes on an object of its own connected to both things" \
+    '"relation_mutation"' "List every <Relation> link with its ends"; do
+    case "$ingest_skill" in
+        *"$phrase"*) ok "ingest-docs/SKILL.md says '$phrase'" ;;
+        *) no "ingest-docs/SKILL.md says '$phrase'" "skills/ingest-docs/SKILL.md does not say it" ;;
+    esac
+done
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
