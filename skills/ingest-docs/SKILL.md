@@ -688,10 +688,11 @@ uv run <ingest> ask --run <run> --instance <id> [--instance <id2>] --questions <
 ```
 
 `ask` reads in `xresponse` mode: each answer lists the records the read selected, with their id
-and fields, and the links, each with its ends and the fields its relation declares, which is the
-evidence to judge it by: a value that belongs to one link is in the link, not in a record. It
-prints the first records and links of each answer — up to 15 of each within about 3,000
-characters, long values shortened — and counts the rest under `more_records` and `more_links`;
+and fields, which is the evidence to judge it by. A read answers from rows, so a value that
+belongs to one link usually comes back as a field of a record with no type or id; any links an
+answer carries are shown with their ends and the fields their relation declares. It prints the
+first records and links of each answer — up to 15 of each within about 3,000 characters, long
+values shortened — and counts the rest under `more_records` and `more_links`;
 `answers.jsonl` holds each answer whole. `--read-mode single` asks for one short
 answer instead, and `--read-mode raw` for the tables (whole in `answers.jsonl`).
 

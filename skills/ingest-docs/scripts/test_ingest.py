@@ -4391,22 +4391,28 @@ class WriteLoopTests(unittest.TestCase):
         # Nothing selected is shown as such, not as an error.
         self.assertEqual(ingest.records_shown({"objects": [], "relations": []}), {"records": []})
 
-    def test_a_value_on_a_link_is_shown_with_the_link_s_ends(self) -> None:
-        # A value that belongs to one link is stored in a field its relation declares: the answer shows
-        # the link with both ends and that value, so Verify reads it as stored rather than missing.
-        link = {"name": "GainedOption", "identifier": "command='sync', option='--dry-run'",
-                "fields": [{"name": "since_version", "value": {"string_value": "2.4"}}],
-                "relations": [{"object_name": "Command", "identifier": "command='sync'"},
-                              {"object_name": "Option", "identifier": "option='--dry-run'"}]}
-        shown = ingest.records_shown({"objects": [], "relations": [link]})
+    _LINK = {"name": "GainedOption", "identifier": "command='sync', option='--dry-run'",
+             "fields": [{"name": "since_version", "value": {"string_value": "2.4"}}],
+             "relations": [{"object_name": "Command", "identifier": "command='sync'"},
+                           {"object_name": "Option", "identifier": "option='--dry-run'"}]}
+
+    def test_a_link_an_answer_carries_is_shown_with_its_ends_and_fields(self) -> None:
+        # An answer that carries a link shows it with both ends and the values of the fields its relation
+        # declares, not only a count of links.
+        shown = ingest.records_shown({"objects": [], "relations": [self._LINK]})
         self.assertEqual(shown, {"records": [], "links": [
             {"type": "GainedOption", "id": "command='sync', option='--dry-run'",
              "ends": [{"type": "Command", "id": "command='sync'"}, {"type": "Option", "id": "option='--dry-run'"}],
              "fields": {"since_version": "2.4"}}]})
-        # Past the budget, links are counted as records are, and the first one is always shown.
-        many = ingest.records_shown({"objects": [], "relations": [link] * 20}, budget=500)
-        self.assertEqual(len(many["links"]) + many["more_links"], 20)
-        self.assertGreaterEqual(len(many["links"]), 1)
+
+    def test_links_share_the_records_budget_and_the_first_is_always_shown(self) -> None:
+        # One record fills the budget: the first link is shown all the same, and the other four are counted.
+        record = {"name": "Command", "identifier": "command='sync'", "fields": [
+            {"name": "summary", "value": {"string_value": "s" * 1000}},
+            {"name": "notes", "value": {"string_value": "n" * 1000}}]}
+        shown = ingest.records_shown({"objects": [record] * 3, "relations": [self._LINK] * 5}, budget=500)
+        self.assertEqual((len(shown["records"]), shown["more_records"]), (1, 2))
+        self.assertEqual((len(shown["links"]), shown["more_links"]), (1, 4))
 
     def first_chunk(self) -> str:
         manifest = ingest.read_jsonl(Path(self.run_dir, "manifest.jsonl"))
