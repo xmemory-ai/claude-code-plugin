@@ -702,9 +702,9 @@ the type that should hold it.
   description needs to say more precisely what to pick up.
 - **Stored wrong** — a keyed record or a link holds a wrong value, or one should not be there.
   A rewrite does not remove records, and clears a field only where the text says its value no
-  longer holds (leaving the value out keeps the old one); it extracts by the same descriptions as
-  before. Correct it with a structured write, which changes exactly the record named and
-  extracts nothing. To set a field, write a file holding
+  longer holds (leaving the value out keeps the old one on a link whose ends stay the same); it
+  extracts by the same descriptions as before. Correct it with a structured write, which changes
+  exactly the record named and extracts nothing. To set a field, write a file holding
   `[{"object_mutation": {"object_type": "<Type>", "update": {"key": {"<key field>": "<value>"},
   "values": {"<field>": "<correct value>"}}}}]` and run
   `xmemcli --json --instance-id <id> write --mutations-file <file>`. To remove one record, run
