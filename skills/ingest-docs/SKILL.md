@@ -266,12 +266,11 @@ Write one XMD file per instance, `<run>/<instance-slug>.xmd.yml`:
   the version in which a command gained an option — goes in a field the relation declares of its
   own (`fields` on the relation, shaped like an object's fields). Text writes set it from what the
   chunk states about that link; text tells two links between the same two things apart only by a
-  relation key that names such a field. A number goes in such a field where every page that gives
-  it writes it in a sentence, in plain digits (`3000000`, `3,000,000`). Where a page gives it in a
-  table, in code or bold, with a unit or bracket on the digits, in another grouping (`1 500`,
-  `30,00,000`), with a percent, per mille or per ten thousand sign, with a scale word
-  (`3 million`), in words, or as a value to compute from other numbers, it goes on an object of its
-  own connected to both things, with a field description that says how the docs write it.
+  relation key that names such a field. A number that belongs to one link — a quota, a limit, a
+  price — goes on an object of its own connected to both things, with a field description that
+  says how the docs write it: text writes set a number in a relation's field only from some
+  spellings and markup, and a sample of pages cannot show that every page, now and after a
+  refresh, writes it so.
 - **Descriptions are extraction rules**, not labels: what qualifies and what does not, units and
   formats, how to tell similar fields apart, enum decision rules. Say in descriptions that each
   input starts with a `Page:` / `Section:` breadcrumb and a `Source:` URL, and that a value's
@@ -401,8 +400,9 @@ guide, `sample`, the five chunks, keys — applies to what you add.
 
 1. Read the schema: `xmemcli --json schema get <id>`. Show it as a table (objects, fields, keys,
    relations), then map every question to the field that would hold its answer, an object's or one
-   a relation declares, and list the questions with no place in it. When most questions have no
-   place, say so and offer new instances for the docs (steps 4–6) instead of reshaping theirs.
+   a relation declares (for a number that belongs to one link, an object's only, as above), and
+   list the questions with no place in it. When most questions have no place, say so and offer
+   new instances for the docs (steps 4–6) instead of reshaping theirs.
 2. For questions with no place, write additions — new fields, objects or relations, with
    descriptions that mention the `Page:` / `Section:` breadcrumb. Start from
    `xmemcli schema get <id> -o <file>`, edit that file, `xmemcli xmd validate` it, then
@@ -410,8 +410,8 @@ guide, `sample`, the five chunks, keys — applies to what you add.
    `xmemcli schema update <id> --schema-file <file>`. Leave the existing keys alone unless the
    user asks, and change one only if the dry-run finds no colliding records. A relation's fields
    are declared when the relation is added: for a value that belongs to one link of a relation
-   already in their schema, add an object of its own connected to both things, or a new relation
-   that declares the field.
+   already in their schema, add an object of its own connected to both things, or, for a value
+   other than a number, a new relation that declares the field.
 3. Say plainly what writing docs here does, as their schema defines it: records the docs name
    are updated in place, values already there included, and new records are added.
 4. Pick the pilot as above, grouping the questions by shape as step 4 does. **Gate 1** becomes:
@@ -460,10 +460,13 @@ record, one file per write (the chunk id and the write id are in its name), so e
 stay. A chunk lists up to 15 records; `more_objects` counts the rest, so when a record you
 expected is not listed, look in that chunk's `pilot/*.json` file. Show each chunk's section and
 first dozen lines (read those pilot chunk files only) next to what came out of it, with the values
-each write set or changed on links, old and new, read from its `pilot/*.json` file, then the
-`token_estimate` projection for the whole corpus, in xmemory tokens — the usage unit, not model
-tokens. It is projected from this command's writes that report tokens (`based_on_chunks` counts
-them), so take it from the full pilot; a run of one or two chunks projects roughly at best.
+each write set or changed on links, old and new, read from its `pilot/*.json` file (a changed
+link value there names only the link's ends, so where two links share both ends and it matters
+which one held the old value, read those links with their key values before and after the pilot
+write), then the `token_estimate` projection for the whole corpus, in xmemory tokens — the usage
+unit, not model tokens. It is projected from this command's writes that report tokens
+(`based_on_chunks` counts them), so take it from the full pilot; a run of one or two chunks
+projects roughly at best.
 
 Check, and say what you see:
 
@@ -712,7 +715,9 @@ the type that should hold it.
   "<correct value>"}}}}]`, with an endpoint for every role, and beside `endpoints`, where a
   relation key names one of the relation's own fields, `"key": {"<own key field>": "<value>"}`
   holding the link's value of each; to remove the link, a `delete` entry with the same `endpoints`
-  and `key`. Always pass `--instance-id`.
+  and `key`. An endpoint of a type without a key is named by the values that single out its
+  record, `{"object_name": "<role>", "match": {"<field>": "<value>"}}`. Where no such request
+  singles out one link, stop and ask the user. Always pass `--instance-id`.
   Show the exact change and get the user's approval first, and fix the description that led to
   it, so a later rewrite does not bring it back.
 

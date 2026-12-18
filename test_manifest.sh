@@ -101,5 +101,14 @@ for phrase in "where a section introduces several" "where two sections share one
     esac
 done
 
+# A value that belongs to one link is expected in a field its relation declares, and the pilot check reads the values
+# the pilot's links hold, not only their count.
+for phrase in "expect it in a field the relation declares" "check the values its pilot links hold"; do
+    case "$verifying" in
+        *"$phrase"*) ok "VERIFYING.md asks to $phrase" ;;
+        *) no "VERIFYING.md asks to $phrase" "skills/VERIFYING.md does not ask for it" ;;
+    esac
+done
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
