@@ -266,7 +266,11 @@ Write one XMD file per instance, `<run>/<instance-slug>.xmd.yml`:
   the version in which a command gained an option — goes in a field the relation declares of its
   own (`fields` on the relation, shaped like an object's fields). Text writes set it from what the
   chunk states about that link; text tells two links between the same two things apart only by a
-  relation key that names such a field.
+  relation key that names such a field. A number goes in such a field where the docs write it in
+  digits (`3000000`, `3,000,000`); one they state with a percent, per mille or per ten thousand
+  sign, a scale word (`3 million`), digits in spaced groups (`1 500`), in words, or as a value to
+  compute from other numbers goes on an object of its own connected to both things, with a field
+  description that says how the docs write it.
 - **Descriptions are extraction rules**, not labels: what qualifies and what does not, units and
   formats, how to tell similar fields apart, enum decision rules. Say in descriptions that each
   input starts with a `Page:` / `Section:` breadcrumb and a `Source:` URL, and that a value's
@@ -403,7 +407,10 @@ guide, `sample`, the five chunks, keys — applies to what you add.
    `xmemcli schema get <id> -o <file>`, edit that file, `xmemcli xmd validate` it, then
    `xmemcli schema dry-run <id> --schema-file <file>`, show the preview, and on approval
    `xmemcli schema update <id> --schema-file <file>`. Leave the existing keys alone unless the
-   user asks, and change one only if the dry-run finds no colliding records.
+   user asks, and change one only if the dry-run finds no colliding records. A relation's fields
+   are declared when the relation is added: for a value that belongs to one link of a relation
+   already in their schema, add an object of its own connected to both things, or a new relation
+   that declares the field.
 3. Say plainly what writing docs here does, as their schema defines it: records the docs name
    are updated in place, values already there included, and new records are added.
 4. Pick the pilot as above, grouping the questions by shape as step 4 does. **Gate 1** becomes:
